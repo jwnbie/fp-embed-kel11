@@ -5,20 +5,24 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <WebServer.h>
+#include <Preferences.h>
 
 // =====================================================
-// AMBALANCING MK2 - revisi
-// Perubahan utama dari versi sebelumnya:
-//  1. DLPF MPU6050 diaktifkan (register 0x1A) -> noise getaran motor turun
-//  2. Kalibrasi bias gyro otomatis saat start
-//  3. Low-pass ringan pada gyro untuk suku D
-//  4. Kompensasi deadband motor (minPWM)
-//  5. Motor harus di-ARM dulu dari dashboard; setelah jatuh, motor baru
-//     aktif lagi kalau robot sudah diberdirikan mendekati tegak
-//  6. Tombol kalibrasi uprightOffset dari dashboard
-//  7. BluetoothSerial dihapus (WiFi + BT bersamaan bikin loop tidak stabil)
-//  8. Serial 921600 + debug lebih pendek supaya loop tidak ke-blok
-//  9. Bug telemetry "target" diperbaiki
+// AMBALANCING MK2 - revisi 3 (tuning + diagnosis dari web)
+//
+// Fitur dashboard (http://192.168.4.1):
+//  - Semua parameter bisa diubah live dan disimpan ke flash
+//  - Grafik live sudut, PID, dan suku P/I/D
+//  - Perekam jatuh otomatis: ESP32 menyimpan 3 detik terakhir (100 Hz)
+//    sebelum robot jatuh, lalu web menganalisis penyebabnya
+//  - Statistik: lama berdiri, jumlah jatuh per arah, rata-rata PID
+//    (indikator trim: makin dekat 0 makin pas)
+//  - Tes motor & pencari deadband otomatis, terpisah arah + dan -
+//  - Min PWM terpisah untuk arah + dan -
+//  - Rekam data live dari browser + download CSV
+//
+// Nilai default di bawah hanya dipakai kalau flash masih kosong
+// atau setelah tombol "Reset default".
 // =====================================================
 
 // =====================================================
@@ -33,6 +37,7 @@ const unsigned long SIGNAL_TIMEOUT = 300;
 
 WiFiUDP udp;
 WebServer server(80);
+Preferences prefs;
 
 struct ControlPacket {
   float moveAngle;
@@ -66,9 +71,6 @@ const int SCL_PIN = 21;
 
 #define MPU_ADDR 0x68
 
-// Nilai awal. Kalibrasi ulang dari dashboard (tombol "Set offset").
-float uprightOffset = 12.0;
-
 float accelX = 0, accelY = 0, accelZ = 0;
 float gyroX = 0, gyroY = 0, gyroZ = 0;
 
@@ -89,27 +91,39 @@ const int PWM_FREQ = 20000;
 const int PWM_RESOLUTION = 8;
 const int MAX_PWM = 255;
 
-// PWM minimum supaya roda mulai berputar.
-// Cara ukur: angkat robot, naikkan PWM pelan2 sampai roda mulai jalan.
-int minPWM = 55;
-
 // =====================================================
-// PID CONFIGURATION
+// PARAMETER TUNING (default, bisa ditimpa dari flash)
 // =====================================================
 
-float Kp = 30.0;
-float Ki = 0.0;     // mulai dari 0, tambahkan paling akhir
-float Kd = 0.8;
+const float DEF_OFFSET   = 25.67;
+const float DEF_KP       = 30.0;
+const float DEF_KI       = 0.0;
+const float DEF_KD       = 1.0;
+const int   DEF_MINPWM   = 55;    // arah + (perintah PWM positif)
+const int   DEF_MINPWMN  = 55;    // arah - (perintah PWM negatif)
+const float DEF_TRIM     = 0.0;
+const float DEF_MBIAS    = 0.0;   // persen, + = kurangi motor kiri (A), - = kurangi motor kanan (B)
+
+float uprightOffset = DEF_OFFSET;
+float Kp = DEF_KP;
+float Ki = DEF_KI;
+float Kd = DEF_KD;
+int   minPWM = DEF_MINPWM;
+int   minPWMNeg = DEF_MINPWMN;
+float balanceTrim = DEF_TRIM;
+float motorBias = DEF_MBIAS;
+
+bool settingsDirty = false;   // ada perubahan yang belum disimpan ke flash
 
 const float INTEGRAL_LIMIT = 20.0;
 
 float targetAngle = 0.0;
-float balanceTrim = 0.0;
 float turnOffset = 0.0;
 
 float error = 0;
 float integral = 0;
 float pidOutput = 0;
+float pTerm = 0, iTerm = 0, dTerm = 0;
 
 // =====================================================
 // SAFETY
@@ -120,6 +134,39 @@ const float REARM_ANGLE = 5.0;     // motor aktif lagi kalau sudah dekat tegak
 
 bool armed = false;    // motor hanya jalan kalau di-ARM dari dashboard
 bool fallen = true;    // mulai dalam status "jatuh" sampai robot tegak
+
+// =====================================================
+// PEREKAM JATUH (black box)
+// =====================================================
+
+struct LogSample {
+  float angle, target, pid, p, i, d, gyro;
+  int16_t left, right;
+};
+
+const int LOG_N = 300;            // 3 detik @ 100 Hz
+LogSample ringBuf[LOG_N];
+int ringHead = 0;
+int ringCount = 0;
+bool logToggle = false;
+
+LogSample fallBuf[LOG_N];
+int fallLen = 0;
+uint32_t fallId = 0;
+int fallsPos = 0, fallsNeg = 0;
+
+bool wasBalancing = false;
+unsigned long runStartMs = 0;
+unsigned long lastRunMs = 0;
+unsigned long bestRunMs = 0;
+
+// =====================================================
+// TES MOTOR
+// =====================================================
+
+int motorTestPWM = 0;
+int motorTestSide = 0;            // 0 = dua motor, 1 = kiri (A), 2 = kanan (B)
+unsigned long motorTestUntil = 0;
 
 // =====================================================
 // DEBUG TELEMETRY
@@ -144,6 +191,67 @@ unsigned long previousTime = 0;
 const unsigned long LOOP_TIME = 5000; // 200 Hz
 
 // =====================================================
+// SETTINGS (FLASH / NVS)
+// =====================================================
+
+void loadSettings() {
+
+  prefs.begin("ambal", true);   // read-only
+
+  uprightOffset = prefs.getFloat("offset", DEF_OFFSET);
+  Kp            = prefs.getFloat("kp", DEF_KP);
+  Ki            = prefs.getFloat("ki", DEF_KI);
+  Kd            = prefs.getFloat("kd", DEF_KD);
+  minPWM        = prefs.getInt("minpwm", DEF_MINPWM);
+  minPWMNeg     = prefs.getInt("minpwmn", minPWM);
+  balanceTrim   = prefs.getFloat("trim", DEF_TRIM);
+  motorBias     = prefs.getFloat("mbias", DEF_MBIAS);
+
+  prefs.end();
+
+  settingsDirty = false;
+}
+
+
+void saveSettings() {
+
+  prefs.begin("ambal", false);
+
+  prefs.putFloat("offset", uprightOffset);
+  prefs.putFloat("kp", Kp);
+  prefs.putFloat("ki", Ki);
+  prefs.putFloat("kd", Kd);
+  prefs.putInt("minpwm", minPWM);
+  prefs.putInt("minpwmn", minPWMNeg);
+  prefs.putFloat("trim", balanceTrim);
+  prefs.putFloat("mbias", motorBias);
+
+  prefs.end();
+
+  settingsDirty = false;
+}
+
+
+void resetSettings() {
+
+  prefs.begin("ambal", false);
+  prefs.clear();
+  prefs.end();
+
+  uprightOffset = DEF_OFFSET;
+  Kp = DEF_KP;
+  Ki = DEF_KI;
+  Kd = DEF_KD;
+  minPWM = DEF_MINPWM;
+  minPWMNeg = DEF_MINPWMN;
+  balanceTrim = DEF_TRIM;
+  motorBias = DEF_MBIAS;
+
+  integral = 0;
+  settingsDirty = false;
+}
+
+// =====================================================
 // MOTOR CONTROL
 // =====================================================
 
@@ -151,9 +259,10 @@ int applyDeadband(int speed) {
 
   if (speed == 0) return 0;
 
-  int mag = abs(speed);
-  mag = constrain(mag, 1, MAX_PWM);
-  mag = map(mag, 1, MAX_PWM, minPWM, MAX_PWM);
+  int mag = constrain(abs(speed), 1, MAX_PWM);
+  int floorPWM = speed > 0 ? minPWM : minPWMNeg;
+
+  mag = map(mag, 1, MAX_PWM, floorPWM, MAX_PWM);
 
   return speed > 0 ? mag : -mag;
 }
@@ -182,17 +291,21 @@ void setMotor(int pin1, int pin2, int speed, bool inverted = false) {
 
 void driveRobot(int balancePWM, int turnPWM) {
 
-  int leftSpeed = constrain(balancePWM + turnPWM, -MAX_PWM, MAX_PWM);
-  int rightSpeed = constrain(balancePWM - turnPWM, -MAX_PWM, MAX_PWM);
+  float leftSpeed = constrain(balancePWM + turnPWM, -MAX_PWM, MAX_PWM);
+  float rightSpeed = constrain(balancePWM - turnPWM, -MAX_PWM, MAX_PWM);
 
-  leftSpeed = applyDeadband(leftSpeed);
-  rightSpeed = applyDeadband(rightSpeed);
+  // Bias motor: kurangi motor yang lebih kuat
+  if (motorBias > 0) leftSpeed *= (1.0 - motorBias / 100.0);
+  if (motorBias < 0) rightSpeed *= (1.0 + motorBias / 100.0);
 
-  debugLeftMotor = leftSpeed;
-  debugRightMotor = rightSpeed;
+  int l = applyDeadband((int)leftSpeed);
+  int r = applyDeadband((int)rightSpeed);
 
-  setMotor(A1A, A1B, leftSpeed, INVERT_MOTOR_A);
-  setMotor(B1A, B1B, rightSpeed, INVERT_MOTOR_B);
+  debugLeftMotor = l;
+  debugRightMotor = r;
+
+  setMotor(A1A, A1B, l, INVERT_MOTOR_A);
+  setMotor(B1A, B1B, r, INVERT_MOTOR_B);
 }
 
 
@@ -205,6 +318,20 @@ void stopMotors() {
 
   debugLeftMotor = 0;
   debugRightMotor = 0;
+}
+
+
+// PWM mentah tanpa deadband, untuk mengukur kapan roda mulai berputar
+void runMotorTest() {
+
+  int l = (motorTestSide == 0 || motorTestSide == 1) ? motorTestPWM : 0;
+  int r = (motorTestSide == 0 || motorTestSide == 2) ? motorTestPWM : 0;
+
+  debugLeftMotor = l;
+  debugRightMotor = r;
+
+  setMotor(A1A, A1B, l, INVERT_MOTOR_A);
+  setMotor(B1A, B1B, r, INVERT_MOTOR_B);
 }
 
 // =====================================================
@@ -320,10 +447,52 @@ void calculatePID(float dt) {
   integral += error * dt;
   integral = constrain(integral, -INTEGRAL_LIMIT, INTEGRAL_LIMIT);
 
-  float derivative = -gyroFiltered;
+  pTerm = Kp * error;
+  iTerm = Ki * integral;
+  dTerm = Kd * -gyroFiltered;
 
-  pidOutput = Kp * error + Ki * integral + Kd * derivative;
-  pidOutput = constrain(pidOutput, -MAX_PWM, MAX_PWM);
+  pidOutput = constrain(pTerm + iTerm + dTerm, -MAX_PWM, MAX_PWM);
+}
+
+// =====================================================
+// PEREKAM JATUH
+// =====================================================
+
+void logSample(float correctedAngle) {
+
+  LogSample &s = ringBuf[ringHead];
+
+  s.angle = correctedAngle;
+  s.target = targetAngle;
+  s.pid = pidOutput;
+  s.p = pTerm;
+  s.i = iTerm;
+  s.d = dTerm;
+  s.gyro = gyroRate;
+  s.left = debugLeftMotor;
+  s.right = debugRightMotor;
+
+  ringHead = (ringHead + 1) % LOG_N;
+  if (ringCount < LOG_N) ringCount++;
+}
+
+
+void freezeFall(float correctedAngle) {
+
+  int start = (ringHead - ringCount + LOG_N) % LOG_N;
+
+  for (int k = 0; k < ringCount; k++) {
+    fallBuf[k] = ringBuf[(start + k) % LOG_N];
+  }
+
+  fallLen = ringCount;
+  fallId++;
+
+  if (correctedAngle >= 0) fallsPos++;
+  else fallsNeg++;
+
+  lastRunMs = millis() - runStartMs;
+  if (lastRunMs > bestRunMs) bestRunMs = lastRunMs;
 }
 
 // =====================================================
@@ -377,143 +546,554 @@ const char dashboardHTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Balancing Robot MK2</title>
+<title>Ambalancing Tuning</title>
 <style>
 * { box-sizing: border-box; }
-body { font-family: Arial, sans-serif; background: #101820; color: white; margin: 0; padding: 20px; }
-.container { max-width: 650px; margin: auto; }
-h2 { color: #00d4ff; }
-.card { background: #1c2935; padding: 18px; border-radius: 12px; margin-bottom: 15px; }
-.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.value { font-size: 25px; font-weight: bold; color: #00ff9c; }
-.small { color: #aaa; font-size: 13px; }
-input { width: 100%; padding: 12px; margin: 7px 0 15px; border-radius: 6px; border: none; font-size: 16px; background: #e8eef2; }
-button { background: #00a8cc; color: white; border: none; padding: 13px; border-radius: 7px; width: 100%; font-size: 16px; cursor: pointer; margin-bottom: 8px; }
-button:active { background: #007d99; }
-.danger { background: #c0392b; }
+body { font-family: Arial, sans-serif; background: #101820; color: #fff; margin: 0; padding: 14px; }
+.wrap { max-width: 680px; margin: auto; }
+h2 { color: #00d4ff; margin: 6px 0 12px; }
+h3 { margin: 0 0 10px; font-size: 16px; }
+.card { background: #1c2935; padding: 14px; border-radius: 12px; margin-bottom: 12px; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.k { color: #9fb0bf; font-size: 12px; }
+.v { font-size: 20px; font-weight: bold; color: #00ff9c; }
+.v.s { font-size: 16px; }
+.row { display: grid; grid-template-columns: 1fr 44px 92px 44px; gap: 6px; align-items: center; margin-bottom: 8px; }
+.row label { font-size: 14px; }
+input, select { width: 100%; padding: 9px 6px; border-radius: 6px; border: none; font-size: 16px; text-align: center; background: #e8eef2; }
+button { background: #00a8cc; color: #fff; border: none; padding: 11px; border-radius: 7px; font-size: 15px; cursor: pointer; }
+button:active { opacity: .75; }
+.pm { padding: 9px 0; font-size: 18px; }
+.btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ok { background: #27ae60; }
-.status { color: #00ff9c; }
+.danger { background: #c0392b; }
+.warn { background: #d68910; }
+.gray { background: #4a5a68; }
+#state { font-weight: bold; }
+#toast { position: sticky; bottom: 8px; min-height: 0; color: #101820; background: #ffd166; font-size: 14px; border-radius: 8px; padding: 0 10px; }
+#toast:not(:empty) { padding: 8px 10px; }
+#dirty { color: #ffd166; font-size: 13px; }
+canvas { width: 100%; height: 170px; background: #0d141b; border-radius: 8px; display: block; }
+.legend { font-size: 12px; color: #9fb0bf; margin-top: 6px; line-height: 1.8; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 8px; }
+.small { color: #9fb0bf; font-size: 12px; }
+.hint { font-size: 13px; color: #cfd8e0; margin-top: 8px; }
+ul.diag { margin: 8px 0 0; padding-left: 18px; font-size: 14px; line-height: 1.5; }
+ul.diag li { margin-bottom: 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+td, th { padding: 5px 4px; border-bottom: 1px solid #2c3e50; text-align: left; }
+th { color: #9fb0bf; font-weight: normal; }
+.sweep { font-size: 22px; font-weight: bold; color: #ffd166; text-align: center; margin: 8px 0; }
 </style>
 </head>
 <body>
-<div class="container">
+<div class="wrap">
 
-<h2>Balancing Robot MK2</h2>
-<p class="small">ESP32 WiFi Control Dashboard</p>
+<h2>Ambalancing Tuning</h2>
 
 <div class="card">
-<h3>Motor</h3>
-<p>Status: <strong id="armstate">-</strong></p>
-<button class="ok" onclick="send({arm:1})">ARM (motor aktif)</button>
-<button class="danger" onclick="send({arm:0})">DISARM (motor mati)</button>
-<p class="small">Setelah ARM, motor baru jalan kalau robot diberdirikan mendekati tegak (&lt; 5&deg;).</p>
+<h3>Motor: <span id="state">-</span></h3>
+<div class="btns">
+<button class="ok" onclick="act({arm:1})">ARM</button>
+<button class="danger" onclick="act({arm:0})">DISARM</button>
+</div>
+<p class="small">Setelah ARM, motor baru jalan kalau robot diberdirikan dalam &plusmn;5&deg; dari titik tegak.</p>
 </div>
 
 <div class="card">
-<h3>Live Telemetry</h3>
 <div class="grid">
-<div><p class="small">Raw Pitch</p><div class="value" id="pitch">0</div></div>
-<div><p class="small">Filtered Pitch</p><div class="value" id="fpitch">0</div></div>
-<div><p class="small">Corrected Angle</p><div class="value" id="angle">0</div></div>
-<div><p class="small">PID Output</p><div class="value" id="pid">0</div></div>
-<div><p class="small">Gyro (deg/s)</p><div class="value" id="gyro">0</div></div>
-<div><p class="small">Left / Right PWM</p><div class="value" id="lr">0</div></div>
+<div><div class="k">Corrected</div><div class="v" id="angle">0</div></div>
+<div><div class="k">PID</div><div class="v" id="pid">0</div></div>
+<div><div class="k">Gyro</div><div class="v" id="gyro">0</div></div>
+<div><div class="k">Suku P</div><div class="v s" id="pterm">0</div></div>
+<div><div class="k">Suku I</div><div class="v s" id="iterm">0</div></div>
+<div><div class="k">Suku D</div><div class="v s" id="dterm">0</div></div>
+<div><div class="k">Pitch filter</div><div class="v s" id="fpitch">0</div></div>
+<div><div class="k">PWM L / R</div><div class="v s" id="lr">0</div></div>
+<div><div class="k">Target</div><div class="v s" id="target">0</div></div>
 </div>
 </div>
 
 <div class="card">
-<h3>Kalibrasi titik tegak</h3>
-<p>uprightOffset: <strong id="offset">0</strong>&deg;</p>
-<button onclick="send({calib:1})">Set offset = posisi sekarang</button>
-<p class="small">DISARM dulu, pegang robot di titik seimbangnya, lalu tekan tombol ini.</p>
+<canvas id="chart"></canvas>
+<div class="legend">
+<span class="dot" style="background:#00ff9c"></span>Sudut (&plusmn;<span id="scaleLbl">10</span>&deg;)
+<span class="dot" style="background:#ff9f43"></span>PID (&plusmn;255)
+<span class="dot" style="background:#c39bff"></span>Suku I (&plusmn;255)
+<button class="gray" style="padding:4px 10px;font-size:12px;margin-left:8px" onclick="toggleScale()">Skala</button>
+</div>
 </div>
 
 <div class="card">
-<h3>PID Tuning</h3>
-<label>Kp</label><input type="number" id="kp" step="0.5" min="0" max="200">
-<label>Ki</label><input type="number" id="ki" step="0.05" min="0" max="20">
-<label>Kd</label><input type="number" id="kd" step="0.05" min="0" max="20">
-<label>Min PWM (deadband motor)</label><input type="number" id="minpwm" step="1" min="0" max="150">
-<button onclick="updatePID()">Apply</button>
+<h3>Statistik balancing</h3>
+<div class="grid">
+<div><div class="k">Berdiri sekarang</div><div class="v s" id="runNow">-</div></div>
+<div><div class="k">Terakhir</div><div class="v s" id="runLast">-</div></div>
+<div><div class="k">Terlama</div><div class="v s" id="runBest">-</div></div>
+<div><div class="k">Jatuh <span class="lblPos">arah +</span></div><div class="v s" id="fPos">0</div></div>
+<div><div class="k">Jatuh <span class="lblNeg">arah &minus;</span></div><div class="v s" id="fNeg">0</div></div>
+<div><div class="k">Rata-rata PID 5 dtk</div><div class="v s" id="pidAvg">-</div></div>
+</div>
+<p class="hint" id="trimHint">Rata-rata PID dihitung saat robot sedang balancing.</p>
+<div class="row" style="grid-template-columns:1fr 1fr;margin-top:10px">
+<label>Sudut + artinya robot condong ke</label>
+<select id="dirMap" onchange="saveDirMap()">
+<option value="">(belum dicek)</option>
+<option value="esp">sisi ESP32</option>
+<option value="bat">sisi baterai</option>
+</select>
+</div>
+<p class="small">Cara cek: DISARM, miringkan robot ke arah ESP32, lihat Corrected jadi + atau &minus;.</p>
 </div>
 
 <div class="card">
-<h3>Balance Trim</h3>
-<label>Trim target angle (derajat)</label>
-<input type="number" id="balance" step="0.1" min="-5" max="5">
-<button onclick="send({balance:document.getElementById('balance').value})">Apply Trim</button>
-<p class="small">Perintah UDP dari remote ditambahkan ke nilai ini.</p>
+<h3>Analisis jatuh terakhir <span class="small" id="fallMeta"></span></h3>
+<canvas id="fallChart"></canvas>
+<div class="legend">
+3 detik terakhir sebelum jatuh &middot;
+<span class="dot" style="background:#00ff9c"></span>Sudut (&plusmn;35&deg;)
+<span class="dot" style="background:#ff9f43"></span>PID
+<span class="dot" style="background:#c39bff"></span>Suku I
+</div>
+<ul class="diag" id="fallDiag"><li>Belum ada data jatuh. ARM robot, berdirikan, lalu biarkan sampai jatuh.</li></ul>
+<div class="btns" style="margin-top:8px">
+<button class="gray" onclick="downloadFall()">Download CSV jatuh ini</button>
+<button class="gray" onclick="clearHistory()">Hapus riwayat</button>
+</div>
+<table id="fallTable"><thead><tr><th>#</th><th>Arah</th><th>Berdiri</th><th>PID mentok</th><th>Catatan</th></tr></thead><tbody></tbody></table>
 </div>
 
 <div class="card">
-<h3>Robot Status</h3>
-<p>Final Target: <span id="target">0</span>&deg;</p>
-<p>Turn Offset: <span id="turn">0</span></p>
-<p>WiFi Clients: <span id="clients">0</span></p>
-<p>UDP Packets: <span id="packets">0</span></p>
-<p>Connection: <strong class="status" id="connection">-</strong></p>
+<h3>Parameter <span id="dirty"></span></h3>
+<div id="params"></div>
+<p class="small">Tombol &minus;/+ langsung diterapkan. Ketik angka lalu tekan Enter juga langsung diterapkan.</p>
 </div>
+
+<div class="card">
+<h3>Kalibrasi &amp; simpan</h3>
+<div class="btns">
+<button onclick="act({calib:1})">Set offset = posisi sekarang</button>
+<button onclick="act({fold:1})">Gabung trim ke offset</button>
+<button class="ok" onclick="act({save:1})">Simpan ke flash</button>
+<button class="warn" onclick="if(confirm('Kembalikan semua parameter ke default?')) act({reset:1})">Reset default</button>
+</div>
+<p class="small">Set offset, simpan, dan reset hanya bisa saat DISARM (tulis flash bisa membuat loop berhenti sesaat).</p>
+</div>
+
+<div class="card">
+<h3>Tes motor &amp; cari Min PWM</h3>
+<p class="small">Hanya saat DISARM. ANGKAT ROBOT sampai roda menggantung dulu.</p>
+<div class="row" style="grid-template-columns:1fr 1fr">
+<label>Motor</label>
+<select id="tSide"><option value="0">Dua motor</option><option value="1">Kiri (A)</option><option value="2">Kanan (B)</option></select>
+</div>
+<div class="row" style="grid-template-columns:1fr 1fr">
+<label>PWM tes</label>
+<input type="number" id="tPwm" value="120" min="0" max="255" step="5">
+</div>
+<div class="btns">
+<button onclick="motorTest(1)">Putar arah + (1 dtk)</button>
+<button onclick="motorTest(-1)">Putar arah &minus; (1 dtk)</button>
+</div>
+<div class="sweep" id="sweepVal"></div>
+<div class="btns">
+<button class="warn" id="swPos" onclick="startSweep(1)">Cari Min PWM arah +</button>
+<button class="warn" id="swNeg" onclick="startSweep(-1)">Cari Min PWM arah &minus;</button>
+</div>
+<button class="ok" id="swHit" style="width:100%;margin-top:8px;display:none" onclick="sweepHit()">RODA MULAI BERPUTAR!</button>
+<p class="small">Cari Min PWM: PWM dinaikkan pelan dari 20. Tekan tombol hijau tepat saat roda mulai berputar. Hasilnya langsung dipasang ke Min PWM arah itu (jangan lupa Simpan).</p>
+</div>
+
+<div class="card">
+<h3>Rekam data live</h3>
+<div class="btns">
+<button id="recBtn" onclick="toggleRec()">Mulai rekam</button>
+<button class="gray" onclick="downloadCSV()">Download CSV</button>
+</div>
+<p class="small" id="recInfo">0 baris (~5 sampel/detik dari browser)</p>
+</div>
+
+<p class="small">WiFi: <span id="conn">-</span> &middot; Klien: <span id="clients">0</span> &middot; UDP: <span id="packets">0</span></p>
+<div id="toast"></div>
 
 </div>
 
 <script>
-let initialized = false;
+const PARAMS = [
+  {id:'kp',      label:'Kp',                    step:1,    dec:1},
+  {id:'kd',      label:'Kd',                    step:0.1,  dec:2},
+  {id:'ki',      label:'Ki',                    step:0.1,  dec:2},
+  {id:'balance', label:'Balance trim (°)',      step:0.5,  dec:1},
+  {id:'offset',  label:'Offset (°)',            step:0.5,  dec:2},
+  {id:'minpwm',  label:'Min PWM arah +',        step:5,    dec:0},
+  {id:'minpwmn', label:'Min PWM arah −',        step:5,    dec:0},
+  {id:'mbias',   label:'Bias motor (%)',        step:1,    dec:0}
+];
 
-async function refreshData() {
+function $(id) { return document.getElementById(id); }
+function fmt(v, d) { return Number(v).toFixed(d); }
+function avg(a) { return a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0; }
+
+const box = $('params');
+PARAMS.forEach(p => {
+  box.insertAdjacentHTML('beforeend',
+    '<div class="row"><label>' + p.label + '</label>' +
+    '<button class="pm gray" onclick="stepP(\'' + p.id + '\',-1)">&minus;</button>' +
+    '<input type="number" step="' + p.step + '" id="in_' + p.id + '">' +
+    '<button class="pm gray" onclick="stepP(\'' + p.id + '\',1)">+</button></div>');
+});
+PARAMS.forEach(p => {
+  $('in_' + p.id).addEventListener('keydown', e => {
+    if (e.key === 'Enter') { setP(p.id, e.target.value); e.target.blur(); }
+  });
+});
+
+let syncInputs = true;
+let editing = null;
+document.addEventListener('focusin', e => { if (e.target.tagName === 'INPUT') editing = e.target.id; });
+document.addEventListener('focusout', () => { editing = null; });
+
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.textContent = '', 3500);
+}
+
+async function act(obj, quiet) {
+  try {
+    const r = await fetch('/api/set?' + new URLSearchParams(obj));
+    const txt = await r.text();
+    if (!quiet) toast(txt);
+    syncInputs = true;
+    return r.ok;
+  } catch (e) {
+    toast('Gagal mengirim');
+    return false;
+  }
+}
+
+function setP(id, val) {
+  if (val === '' || isNaN(Number(val))) { toast('Angka tidak valid'); return; }
+  const o = {}; o[id] = val; act(o);
+}
+
+function stepP(id, dir) {
+  const p = PARAMS.find(x => x.id === id);
+  const el = $('in_' + id);
+  const v = (Number(el.value) || 0) + dir * p.step;
+  el.value = v.toFixed(p.dec);
+  setP(id, el.value);
+}
+
+// ---------- arah ----------
+let dirMap = '';
+try { dirMap = localStorage.getItem('ambal_dir') || ''; } catch (e) {}
+$('dirMap').value = dirMap;
+function dirName(sign) {
+  if (dirMap === 'esp') return sign > 0 ? 'ke ESP32' : 'ke baterai';
+  if (dirMap === 'bat') return sign > 0 ? 'ke baterai' : 'ke ESP32';
+  return sign > 0 ? 'arah +' : 'arah −';
+}
+function saveDirMap() {
+  dirMap = $('dirMap').value;
+  try { localStorage.setItem('ambal_dir', dirMap); } catch (e) {}
+  document.querySelectorAll('.lblPos').forEach(e => e.textContent = dirName(1));
+  document.querySelectorAll('.lblNeg').forEach(e => e.textContent = dirName(-1));
+  renderHistory();
+}
+
+// ---------- grafik ----------
+function drawChart(canvas, series, n) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = '#2c3e50'; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+  series.forEach(s => {
+    const len = s.data.length;
+    if (!len) return;
+    g.strokeStyle = s.color; g.lineWidth = 1.6; g.beginPath();
+    s.data.forEach((v, i) => {
+      const x = w - (len - 1 - i) * w / (n - 1);
+      let y = h / 2 - (v / s.scale) * (h / 2);
+      y = Math.max(1, Math.min(h - 1, y));
+      if (i) g.lineTo(x, y); else g.moveTo(x, y);
+    });
+    g.stroke();
+  });
+}
+
+const N = 150;
+let hist = [];
+let angScale = 10;
+function toggleScale() {
+  angScale = angScale === 10 ? 30 : (angScale === 30 ? 3 : 10);
+  $('scaleLbl').textContent = angScale;
+  drawLive();
+}
+function drawLive() {
+  drawChart($('chart'), [
+    {data: hist.map(d => d.iterm), scale: 255, color: '#c39bff'},
+    {data: hist.map(d => d.pid), scale: 255, color: '#ff9f43'},
+    {data: hist.map(d => d.angle), scale: angScale, color: '#00ff9c'}
+  ], N);
+}
+
+// ---------- statistik ----------
+let pidWin = [];
+function fmtMs(ms) { return ms > 0 ? (ms / 1000).toFixed(1) + ' dtk' : '-'; }
+
+function updateStats(d) {
+  $('runNow').textContent = d.balancing ? fmtMs(d.runms) : '-';
+  $('runLast').textContent = fmtMs(d.lastrun);
+  $('runBest').textContent = fmtMs(d.bestrun);
+  $('fPos').textContent = d.fpos;
+  $('fNeg').textContent = d.fneg;
+
+  const now = performance.now();
+  if (d.balancing) pidWin.push({t: now, v: d.pid});
+  pidWin = pidWin.filter(x => now - x.t < 5000);
+
+  const el = $('pidAvg'), hint = $('trimHint');
+  if (pidWin.length < 10) {
+    el.textContent = '-'; el.style.color = '#00ff9c';
+    hint.textContent = 'Rata-rata PID dihitung saat robot sedang balancing.';
+    return;
+  }
+  const m = avg(pidWin.map(x => x.v));
+  el.textContent = fmt(m, 0);
+  const a = Math.abs(m);
+  el.style.color = a < 15 ? '#00ff9c' : (a < 40 ? '#ffd166' : '#ff6b6b');
+  if (a < 15) hint.textContent = 'Rata-rata PID dekat 0: trim sudah pas, robot tidak terus mendorong ke satu arah.';
+  else hint.textContent = 'Motor terus mendorong ke satu arah (robot melaju). Ubah Balance trim 0,5° lalu lihat angka ini: kalau makin dekat 0, arahnya benar; kalau makin jauh, balik arah.';
+}
+
+// ---------- analisis jatuh ----------
+let lastFallId = null;
+let fallCSV = '';
+let fallHistory = [];
+
+function parseCSV(txt) {
+  const lines = txt.trim().split('\n');
+  const head = lines[0].split(',');
+  return lines.slice(1).map(l => {
+    const v = l.split(','); const o = {};
+    head.forEach((h, i) => o[h] = Number(v[i]));
+    return o;
+  });
+}
+
+function analyzeFall(rows) {
+  const n = rows.length;
+  if (n < 20) return {dir: 0, sat: 0, msgs: ['Data terlalu sedikit (robot berdiri kurang dari 0,2 detik).'], short: 'singkat'};
+  const dir = Math.sign(rows[n - 1].angle) || 1;
+  const w1 = rows.slice(Math.max(0, n - 100));
+  const sat = w1.filter(r => Math.abs(r.pid) >= 250).length / w1.length;
+  const maxPid = Math.max.apply(null, w1.map(r => Math.abs(r.pid)));
+  const iMean = avg(w1.map(r => r.i));
+  const msgs = [], tags = [];
+  const nm = dirName(dir);
+
+  if (sat > 0.3) {
+    msgs.push('PID mentok ±255 selama ' + Math.round(sat * 100) + '% dari 1 detik terakhir. Motor sudah penuh tapi tetap jatuh ' + nm + ': koreksinya terlambat (coba naikkan Kd atau Kp sedikit), atau motor kurang kuat di arah ini (cek baterai, cek Min PWM arah ini di Tes motor).');
+    tags.push('motor penuh');
+  } else if (maxPid < 180) {
+    msgs.push('PID paling besar cuma ' + fmt(maxPid, 0) + ' sebelum jatuh. Koreksinya terlalu lemah: coba naikkan Kp.');
+    tags.push('Kp lemah');
+  }
+
+  if (Math.sign(iMean) === dir && Math.abs(iMean) > 8) {
+    msgs.push('Suku I rata-rata ' + fmt(iMean, 0) + ', berlawanan dengan arah koreksi. Integral menumpuk dan menghambat: turunkan Ki atau set 0.');
+    tags.push('Ki melawan');
+  }
+
+  const w2 = rows.slice(Math.max(0, n - 250), Math.max(0, n - 50));
+  const pidMean = avg(w2.map(r => r.pid));
+  if (w2.length > 50 && Math.abs(pidMean) > 40) {
+    msgs.push('Sebelum jatuh motor terus mendorong ke satu arah (rata-rata PID ' + fmt(pidMean, 0) + '). Robot sedang melaju: setel Balance trim sampai rata-rata PID di Statistik mendekati 0.');
+    tags.push('trim');
+  }
+
+  let zc = 0;
+  for (let i = 1; i < n; i++) {
+    const a = rows[i - 1].angle - rows[i - 1].target, b = rows[i].angle - rows[i].target;
+    if ((a < 0 && b >= 0) || (a >= 0 && b < 0)) zc++;
+  }
+  const dur = n / 100;
+  if (zc / dur > 3) {
+    msgs.push('Sudut bolak-balik ' + zc + ' kali dalam ' + fmt(dur, 1) + ' detik. Robot berosilasi: naikkan Kd sedikit, atau turunkan Kp.');
+    tags.push('osilasi');
+  }
+
+  if (!msgs.length) {
+    msgs.push('Tidak ada pola yang mencolok. Rekam beberapa kali jatuh lagi dan bandingkan di tabel.');
+    tags.push('-');
+  }
+  return {dir: dir, sat: sat, msgs: msgs, short: tags.join(', ')};
+}
+
+async function loadFall(d) {
+  try {
+    const r = await fetch('/api/fall.csv', {cache: 'no-store'});
+    if (!r.ok) return;
+    fallCSV = await r.text();
+    const rows = parseCSV(fallCSV);
+    const res = analyzeFall(rows);
+    $('fallMeta').textContent = '(#' + d.fallid + ', ' + dirName(res.dir) + ', berdiri ' + fmtMs(d.lastrun) + ')';
+    $('fallDiag').innerHTML = res.msgs.map(m => '<li>' + m + '</li>').join('');
+    drawChart($('fallChart'), [
+      {data: rows.map(x => x.i), scale: 255, color: '#c39bff'},
+      {data: rows.map(x => x.pid), scale: 255, color: '#ff9f43'},
+      {data: rows.map(x => x.angle), scale: 35, color: '#00ff9c'}
+    ], 300);
+    fallHistory.unshift({id: d.fallid, dir: res.dir, run: d.lastrun, sat: res.sat, note: res.short,
+                         kp: d.kp, ki: d.ki, kd: d.kd, trim: d.balance});
+    fallHistory = fallHistory.slice(0, 12);
+    renderHistory();
+  } catch (e) {}
+}
+
+function renderHistory() {
+  $('fallTable').querySelector('tbody').innerHTML = fallHistory.map(f =>
+    '<tr><td>' + f.id + '</td><td>' + dirName(f.dir) + '</td><td>' + fmtMs(f.run) + '</td><td>' +
+    Math.round(f.sat * 100) + '%</td><td>' + f.note + '<br><span class="small">Kp ' + f.kp + ' Ki ' + f.ki +
+    ' Kd ' + f.kd + ' trim ' + f.trim + '</span></td></tr>').join('');
+}
+function clearHistory() { fallHistory = []; renderHistory(); }
+
+function downloadText(txt, name) {
+  const blob = new Blob([txt], {type: 'text/csv'});
+  const a = document.createElement('a');
+  a.download = name;
+  a.href = URL.createObjectURL(blob);
+  document.body.appendChild(a); a.click(); a.remove();
+}
+function stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+function downloadFall() {
+  if (!fallCSV) { toast('Belum ada data jatuh'); return; }
+  downloadText(fallCSV, 'ambal_jatuh_' + (lastFallId || 0) + '_' + stamp() + '.csv');
+}
+
+// ---------- tes motor ----------
+async function motorTest(sign, pwmOverride, ms) {
+  const pwm = pwmOverride !== undefined ? pwmOverride : Number($('tPwm').value);
+  return act({motortest: 1, pwm: sign * pwm, side: $('tSide').value, ms: ms || 1000}, pwmOverride !== undefined);
+}
+
+let sweep = null;
+function startSweep(sign) {
+  if (sweep) { stopSweep(); return; }
+  if (!confirm('Roda sudah menggantung? Robot harus DISARM.')) return;
+  sweep = {sign: sign, pwm: 20};
+  $('swHit').style.display = 'block';
+  $(sign > 0 ? 'swPos' : 'swNeg').textContent = 'Stop';
+  sweepStep();
+}
+async function sweepStep() {
+  if (!sweep) return;
+  if (sweep.pwm > 200) { toast('Sampai PWM 200 roda belum berputar? Cek kabel motor & baterai.'); stopSweep(); return; }
+  $('sweepVal').textContent = 'PWM ' + (sweep.sign > 0 ? '+' : '−') + sweep.pwm;
+  const ok = await motorTest(sweep.sign, sweep.pwm, 700);
+  if (!ok) { stopSweep(); return; }
+  sweep.timer = setTimeout(() => { if (sweep) { sweep.pwm += 5; sweepStep(); } }, 600);
+}
+function stopSweep() {
+  if (sweep && sweep.timer) clearTimeout(sweep.timer);
+  sweep = null;
+  act({motortest: 1, pwm: 0, ms: 50}, true);
+  $('swHit').style.display = 'none';
+  $('swPos').textContent = 'Cari Min PWM arah +';
+  $('swNeg').textContent = 'Cari Min PWM arah −';
+}
+function sweepHit() {
+  if (!sweep) return;
+  const v = Math.max(0, sweep.pwm - 5);
+  const id = sweep.sign > 0 ? 'minpwm' : 'minpwmn';
+  const sgn = sweep.sign;
+  stopSweep();
+  $('sweepVal').textContent = 'Min PWM arah ' + (sgn > 0 ? '+' : '−') + ' = ' + v;
+  setP(id, v);
+}
+
+// ---------- rekam live ----------
+let recording = false, recRows = [], recT0 = 0;
+const REC_COLS = ['t','pitch','fpitch','angle','target','pid','pterm','iterm','dterm','gyro','left','right',
+                  'kp','ki','kd','minpwm','minpwmn','offset','balance','mbias','armed','fallen'];
+function toggleRec() {
+  recording = !recording;
+  if (recording) { recRows = []; recT0 = performance.now(); }
+  $('recBtn').textContent = recording ? 'Stop rekam' : 'Mulai rekam';
+  $('recBtn').className = recording ? 'danger' : '';
+}
+function downloadCSV() {
+  if (!recRows.length) { toast('Belum ada data'); return; }
+  const lines = [REC_COLS.join(',')].concat(recRows.map(r => REC_COLS.map(k => r[k]).join(',')));
+  downloadText(lines.join('\n'), 'ambal_live_' + stamp() + '.csv');
+}
+
+// ---------- loop utama ----------
+async function refresh() {
   try {
     const r = await fetch('/api/data', {cache: 'no-store'});
     if (!r.ok) throw new Error('HTTP');
     const d = await r.json();
+    d.balancing = d.armed && !d.fallen;
 
-    document.getElementById('pitch').textContent = d.pitch.toFixed(2) + '°';
-    document.getElementById('fpitch').textContent = d.fpitch.toFixed(2) + '°';
-    document.getElementById('angle').textContent = d.angle.toFixed(2) + '°';
-    document.getElementById('pid').textContent = d.pid.toFixed(1);
-    document.getElementById('gyro').textContent = d.gyro.toFixed(1);
-    document.getElementById('lr').textContent = d.left + ' / ' + d.right;
-    document.getElementById('offset').textContent = d.offset.toFixed(2);
-    document.getElementById('target').textContent = d.target.toFixed(2);
-    document.getElementById('turn').textContent = d.turn;
-    document.getElementById('clients').textContent = d.clients;
-    document.getElementById('packets').textContent = d.packets;
-    document.getElementById('connection').textContent = d.signal <= 300 ? 'UDP Active' : 'UDP Timeout';
-    document.getElementById('armstate').textContent =
-      !d.armed ? 'DISARMED' : (d.fallen ? 'ARMED - tunggu robot tegak' : 'ARMED - balancing');
+    $('angle').textContent = fmt(d.angle, 2) + '°';
+    $('pid').textContent = fmt(d.pid, 0);
+    $('gyro').textContent = fmt(d.gyro, 1);
+    $('pterm').textContent = fmt(d.pterm, 0);
+    $('iterm').textContent = fmt(d.iterm, 0);
+    $('dterm').textContent = fmt(d.dterm, 0);
+    $('fpitch').textContent = fmt(d.fpitch, 2) + '°';
+    $('lr').textContent = d.left + ' / ' + d.right;
+    $('target').textContent = fmt(d.target, 1) + '°';
+    $('clients').textContent = d.clients;
+    $('packets').textContent = d.packets;
+    $('conn').textContent = 'terhubung';
+    $('state').textContent = d.mtest ? 'TES MOTOR' :
+      (!d.armed ? 'DISARMED' : (d.fallen ? 'ARMED - tunggu robot tegak' : 'ARMED - balancing'));
+    $('state').style.color = d.mtest ? '#ffd166' : (!d.armed ? '#ff6b6b' : (d.fallen ? '#ffd166' : '#00ff9c'));
+    $('dirty').textContent = d.dirty ? '(belum disimpan ke flash)' : '';
 
-    if (!initialized) {
-      document.getElementById('kp').value = d.kp;
-      document.getElementById('ki').value = d.ki;
-      document.getElementById('kd').value = d.kd;
-      document.getElementById('minpwm').value = d.minpwm;
-      document.getElementById('balance').value = d.balance;
-      initialized = true;
+    if (syncInputs) {
+      PARAMS.forEach(p => {
+        const el = $('in_' + p.id);
+        if (editing !== el.id) el.value = fmt(d[p.id], p.dec);
+      });
+      syncInputs = false;
+    }
+
+    hist.push(d);
+    if (hist.length > N) hist.shift();
+    drawLive();
+    updateStats(d);
+
+    if (lastFallId === null) lastFallId = d.fallid;
+    else if (d.fallid !== lastFallId) { lastFallId = d.fallid; loadFall(d); }
+
+    if (recording) {
+      const row = Object.assign({}, d);
+      row.t = ((performance.now() - recT0) / 1000).toFixed(2);
+      recRows.push(row);
+      $('recInfo').textContent = recRows.length + ' baris (~' + row.t + ' s)';
     }
   } catch (e) {
-    document.getElementById('connection').textContent = 'Disconnected';
+    $('conn').textContent = 'terputus';
   }
 }
 
-async function send(obj) {
-  try {
-    const r = await fetch('/api/set?' + new URLSearchParams(obj));
-    alert(await r.text());
-  } catch (e) {
-    alert('Gagal mengirim');
-  }
-}
-
-function updatePID() {
-  send({
-    kp: document.getElementById('kp').value,
-    ki: document.getElementById('ki').value,
-    kd: document.getElementById('kd').value,
-    minpwm: document.getElementById('minpwm').value
-  });
-}
-
-setInterval(refreshData, 400);
-refreshData();
+saveDirMap();
+setInterval(refresh, 200);
+refresh();
 </script>
 </body>
 </html>
@@ -524,7 +1104,7 @@ refreshData();
 // =====================================================
 
 void handleRoot() {
-  server.send_P(200, "text/html", dashboardHTML);
+  server.send_P(200, "text/html; charset=utf-8", dashboardHTML);
 }
 
 
@@ -548,72 +1128,145 @@ bool getFloatArgument(const char* name, float &value, float minValue, float maxV
 }
 
 
+// Satu parameter float: validasi + terapkan. Return false kalau sudah kirim error.
+bool applyFloatParam(const char* name, float &target, float minV, float maxV, const char* label) {
+
+  if (!server.hasArg(name)) return true;
+
+  float v;
+  if (!getFloatArgument(name, v, minV, maxV)) {
+    String msg = String("Nilai ") + label + " tidak valid (" + String(minV, 1) + " s/d " + String(maxV, 1) + ")";
+    server.send(400, "text/plain", msg);
+    return false;
+  }
+
+  target = v;
+  settingsDirty = true;
+  return true;
+}
+
+
+bool applyIntParam(const char* name, int &target, float minV, float maxV, const char* label) {
+
+  if (!server.hasArg(name)) return true;
+
+  float v;
+  if (!getFloatArgument(name, v, minV, maxV)) {
+    String msg = String("Nilai ") + label + " tidak valid (" + String(minV, 0) + " s/d " + String(maxV, 0) + ")";
+    server.send(400, "text/plain", msg);
+    return false;
+  }
+
+  target = (int)v;
+  settingsDirty = true;
+  return true;
+}
+
+
 void handleSetParameters() {
 
-  float newKp = Kp;
-  float newKi = Ki;
-  float newKd = Kd;
-  float newMinPWM = minPWM;
-  float newBalance = balanceTrim;
-  float armValue = 0;
+  String msg = "OK";
 
-  if (server.hasArg("kp") && !getFloatArgument("kp", newKp, 0.0, 200.0)) {
-    server.send(400, "text/plain", "Invalid Kp"); return;
-  }
-  if (server.hasArg("ki") && !getFloatArgument("ki", newKi, 0.0, 20.0)) {
-    server.send(400, "text/plain", "Invalid Ki"); return;
-  }
-  if (server.hasArg("kd") && !getFloatArgument("kd", newKd, 0.0, 20.0)) {
-    server.send(400, "text/plain", "Invalid Kd"); return;
-  }
-  if (server.hasArg("minpwm") && !getFloatArgument("minpwm", newMinPWM, 0.0, 150.0)) {
-    server.send(400, "text/plain", "Invalid Min PWM"); return;
-  }
-  if (server.hasArg("balance") && !getFloatArgument("balance", newBalance, -5.0, 5.0)) {
-    server.send(400, "text/plain", "Invalid balance trim"); return;
-  }
-  if (server.hasArg("arm") && !getFloatArgument("arm", armValue, 0.0, 1.0)) {
-    server.send(400, "text/plain", "Invalid arm"); return;
-  }
+  // --- Tes motor ---
+  if (server.hasArg("motortest")) {
 
-  if (server.hasArg("kp") || server.hasArg("ki") || server.hasArg("kd")) {
-    Kp = newKp;
-    Ki = newKi;
-    Kd = newKd;
-    integral = 0;
+    if (armed) {
+      server.send(400, "text/plain", "DISARM dulu sebelum tes motor");
+      return;
+    }
+
+    float pwm = 0, ms = 1000, side = 0;
+
+    if (!getFloatArgument("pwm", pwm, -255, 255)) {
+      server.send(400, "text/plain", "PWM tes tidak valid (-255 s/d 255)");
+      return;
+    }
+    if (server.hasArg("ms")) getFloatArgument("ms", ms, 20, 3000);
+    if (server.hasArg("side")) getFloatArgument("side", side, 0, 2);
+
+    motorTestPWM = (int)pwm;
+    motorTestSide = (int)side;
+    motorTestUntil = (pwm == 0) ? 0 : millis() + (unsigned long)ms;
+
+    server.send(200, "text/plain", pwm == 0 ? "Tes motor berhenti" : "Tes motor PWM " + String((int)pwm));
+    return;
   }
 
-  if (server.hasArg("minpwm")) minPWM = (int)newMinPWM;
+  // --- Parameter tuning ---
+  float oldKi = Ki;
 
-  if (server.hasArg("balance")) balanceTrim = newBalance;
+  if (!applyFloatParam("kp", Kp, 0.0, 200.0, "Kp")) return;
+  if (!applyFloatParam("ki", Ki, 0.0, 20.0, "Ki")) return;
+  if (!applyFloatParam("kd", Kd, 0.0, 20.0, "Kd")) return;
+  if (!applyFloatParam("balance", balanceTrim, -5.0, 5.0, "Balance trim")) return;
+  if (!applyFloatParam("offset", uprightOffset, -90.0, 90.0, "Offset")) return;
+  if (!applyFloatParam("mbias", motorBias, -30.0, 30.0, "Bias motor")) return;
+  if (!applyIntParam("minpwm", minPWM, 0, 150, "Min PWM arah +")) return;
+  if (!applyIntParam("minpwmn", minPWMNeg, 0, 150, "Min PWM arah -")) return;
 
+  if (Ki != oldKi) integral = 0;
+
+  if (server.hasArg("kp") || server.hasArg("ki") || server.hasArg("kd") ||
+      server.hasArg("balance") || server.hasArg("offset") || server.hasArg("minpwm") ||
+      server.hasArg("minpwmn") || server.hasArg("mbias")) {
+    msg = "Diterapkan";
+  }
+
+  // --- ARM / DISARM ---
   if (server.hasArg("arm")) {
-    armed = armValue > 0.5;
+    armed = server.arg("arm") == "1";
     fallen = true;        // tunggu robot tegak dulu
     integral = 0;
+    motorTestUntil = 0;
     if (!armed) stopMotors();
+    msg = armed ? "ARMED - berdirikan robot" : "DISARMED";
+  }
+
+  // --- Gabung trim ke offset ---
+  if (server.hasArg("fold")) {
+    uprightOffset += balanceTrim;
+    balanceTrim = 0;
+    integral = 0;
+    settingsDirty = true;
+    msg = "Trim digabung, offset = " + String(uprightOffset, 2) + ". Jangan lupa simpan.";
+  }
+
+  // --- Aksi yang hanya boleh saat DISARM ---
+  bool needDisarm = server.hasArg("calib") || server.hasArg("save") || server.hasArg("reset");
+
+  if (needDisarm && armed) {
+    server.send(400, "text/plain", "DISARM dulu");
+    return;
   }
 
   if (server.hasArg("calib")) {
-    if (armed) {
-      server.send(400, "text/plain", "DISARM dulu sebelum kalibrasi");
-      return;
-    }
     uprightOffset = filteredPitch;
     integral = 0;
-    Serial.print("[OK] uprightOffset = ");
-    Serial.println(uprightOffset, 2);
+    settingsDirty = true;
+    msg = "Offset = " + String(uprightOffset, 2) + ". Jangan lupa simpan.";
   }
 
-  server.send(200, "text/plain", "OK");
+  if (server.hasArg("save")) {
+    saveSettings();
+    msg = "Tersimpan ke flash";
+  }
+
+  if (server.hasArg("reset")) {
+    resetSettings();
+    msg = "Kembali ke default (flash dikosongkan)";
+  }
+
+  server.send(200, "text/plain", msg);
 }
 
 
 void handleTelemetry() {
 
-  char json[700];
+  char json[1100];
 
+  bool balancing = armed && !fallen;
   unsigned long signalAge = hasReceivedPacket ? millis() - lastPacketTime : 999999UL;
+  unsigned long runMs = balancing ? millis() - runStartMs : 0;
 
   snprintf(json, sizeof(json),
     "{"
@@ -621,6 +1274,9 @@ void handleTelemetry() {
     "\"fpitch\":%.2f,"
     "\"angle\":%.2f,"
     "\"pid\":%.2f,"
+    "\"pterm\":%.1f,"
+    "\"iterm\":%.1f,"
+    "\"dterm\":%.1f,"
     "\"gyro\":%.2f,"
     "\"left\":%d,"
     "\"right\":%d,"
@@ -629,12 +1285,22 @@ void handleTelemetry() {
     "\"turn\":%.2f,"
     "\"kp\":%.2f,"
     "\"ki\":%.3f,"
-    "\"kd\":%.2f,"
+    "\"kd\":%.3f,"
     "\"minpwm\":%d,"
+    "\"minpwmn\":%d,"
     "\"offset\":%.2f,"
     "\"balance\":%.2f,"
+    "\"mbias\":%.1f,"
     "\"armed\":%s,"
     "\"fallen\":%s,"
+    "\"mtest\":%s,"
+    "\"dirty\":%s,"
+    "\"fallid\":%lu,"
+    "\"fpos\":%d,"
+    "\"fneg\":%d,"
+    "\"runms\":%lu,"
+    "\"lastrun\":%lu,"
+    "\"bestrun\":%lu,"
     "\"clients\":%d,"
     "\"packets\":%lu,"
     "\"signal\":%lu"
@@ -643,6 +1309,7 @@ void handleTelemetry() {
     filteredPitch,
     debugCorrectedAngle,
     debugPIDOutput,
+    pTerm, iTerm, dTerm,
     debugGyro,
     debugLeftMotor,
     debugRightMotor,
@@ -651,10 +1318,20 @@ void handleTelemetry() {
     turnOffset,
     Kp, Ki, Kd,
     minPWM,
+    minPWMNeg,
     uprightOffset,
     balanceTrim,
+    motorBias,
     armed ? "true" : "false",
     fallen ? "true" : "false",
+    (millis() < motorTestUntil) ? "true" : "false",
+    settingsDirty ? "true" : "false",
+    (unsigned long)fallId,
+    fallsPos,
+    fallsNeg,
+    runMs,
+    lastRunMs,
+    bestRunMs,
     WiFi.softAPgetStationNum(),
     packetCounter,
     signalAge
@@ -665,11 +1342,51 @@ void handleTelemetry() {
 }
 
 
+// CSV 3 detik terakhir sebelum jatuh. Dikirim bertahap (chunked).
+void handleFallCSV() {
+
+  if (armed && !fallen) {
+    server.send(409, "text/plain", "Robot sedang balancing, coba lagi setelah jatuh atau DISARM");
+    return;
+  }
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+
+  server.sendContent("t_ms,angle,target,pid,p,i,d,gyro,left,right\n");
+
+  char line[120];
+  String chunk;
+  chunk.reserve(1600);
+
+  for (int k = 0; k < fallLen; k++) {
+
+    const LogSample &s = fallBuf[k];
+    int tms = (k - fallLen + 1) * 10;   // 0 = sampel terakhir sebelum jatuh
+
+    snprintf(line, sizeof(line), "%d,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d\n",
+             tms, s.angle, s.target, s.pid, s.p, s.i, s.d, s.gyro, s.left, s.right);
+
+    chunk += line;
+
+    if (chunk.length() > 1400) {
+      server.sendContent(chunk);
+      chunk = "";
+    }
+  }
+
+  if (chunk.length()) server.sendContent(chunk);
+  server.sendContent("");
+}
+
+
 void initWebServer() {
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/data", HTTP_GET, handleTelemetry);
   server.on("/api/set", HTTP_GET, handleSetParameters);
+  server.on("/api/fall.csv", HTTP_GET, handleFallCSV);
 
   server.begin();
 
@@ -709,6 +1426,11 @@ void setup() {
   stopMotors();
 
   Serial.println((p1 && p2 && p3 && p4) ? "[OK] Motor PWM" : "[ERROR] Motor PWM");
+
+  // Parameter dari flash
+  loadSettings();
+  Serial.printf("[OK] Settings: Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f\n",
+                Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias);
 
   // WiFi AP
   if (WiFi.softAP(AP_SSID, AP_PASS)) {
@@ -785,12 +1507,38 @@ void loop() {
 
     calculatePID(dt);
 
-    if (armed && !fallen) {
+    bool balancing = armed && !fallen;
+
+    // Mulai sesi berdiri baru
+    if (balancing && !wasBalancing) {
+      runStartMs = millis();
+      ringHead = 0;
+      ringCount = 0;
+    }
+
+    if (balancing) {
       driveRobot((int)pidOutput, (int)turnOffset);
-    } else {
+    }
+    else if (millis() < motorTestUntil) {
+      runMotorTest();
+    }
+    else {
       stopMotors();
       integral = 0;
     }
+
+    // Perekam jatuh: 100 Hz selama balancing
+    if (balancing) {
+      logToggle = !logToggle;
+      if (logToggle) logSample(correctedAngle);
+    }
+
+    // Robot jatuh (bukan karena DISARM): bekukan rekaman
+    if (wasBalancing && !balancing && armed && fallen) {
+      freezeFall(correctedAngle);
+    }
+
+    wasBalancing = balancing;
 
     debugPitch = pitch;
     debugCorrectedAngle = correctedAngle;
@@ -802,11 +1550,11 @@ void loop() {
 
       lastDebug = millis();
 
-      char buf[160];
+      char buf[180];
 
       snprintf(buf, sizeof(buf),
-        ">Pitch:%.2f,Corrected:%.2f,Target:%.2f,PID:%.1f,Gyro:%.1f,L:%d,R:%d",
-        pitch, correctedAngle, targetAngle, pidOutput, gyroRate,
+        ">Pitch:%.2f,Corrected:%.2f,Target:%.2f,PID:%.1f,P:%.1f,I:%.1f,D:%.1f,Gyro:%.2f,L:%d,R:%d",
+        pitch, correctedAngle, targetAngle, pidOutput, pTerm, iTerm, dTerm, gyroRate,
         debugLeftMotor, debugRightMotor);
 
       Serial.println(buf);
@@ -822,7 +1570,8 @@ void loop() {
 
     lastStatusPrint = millis();
 
-    Serial.printf("# armed=%d fallen=%d Kp=%.1f Ki=%.2f Kd=%.2f minPWM=%d offset=%.2f\n",
-                  armed, fallen, Kp, Ki, Kd, minPWM, uprightOffset);
+    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d\n",
+                  armed, fallen, Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
+                  fallsPos, fallsNeg);
   }
 }
