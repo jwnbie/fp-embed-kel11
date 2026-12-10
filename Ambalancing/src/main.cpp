@@ -6,6 +6,9 @@
 #include <WiFiUdp.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <lwip/sockets.h>
 
 // =====================================================
 // AMBALANCING MK2 - revisi 3 (tuning + diagnosis dari web)
@@ -20,6 +23,8 @@
 //  - Tes motor & pencari deadband otomatis, terpisah arah + dan -
 //  - Min PWM terpisah untuk arah + dan -
 //  - Rekam data live dari browser + download CSV
+//  - Perintah teks lewat TCP port 3333 (stream CSV 20 Hz, get/set/fold/save/fall),
+//    lihat bagian PERINTAH TEKS. Alat PC: tools/robot.py
 //
 // Nilai default di bawah hanya dipakai kalau flash masih kosong
 // atau setelah tombol "Reset default".
@@ -1148,7 +1153,7 @@ void handleRoot() {
 }
 
 
-// Sumber argumen untuk processSet(): query string web (dan nanti baris perintah teks).
+// Sumber argumen untuk processSet(): query string web atau baris perintah teks (TCP).
 // Dengan ini logika /api/set cuma ada satu.
 struct ArgSource {
   virtual bool has(const char* name) const = 0;
@@ -1407,7 +1412,7 @@ void handleTelemetry() {
 }
 
 
-// Format CSV rekaman jatuh, dipakai /api/fall.csv
+// Format CSV rekaman jatuh, dipakai /api/fall.csv dan perintah teks "fall"
 const char FALL_CSV_HEADER[] = "t_ms,angle,target,pid,p,i,d,gyro,left,right\n";
 
 void formatFallLine(int k, int len, char* line, size_t size) {
@@ -1469,6 +1474,461 @@ void initWebServer() {
 }
 
 // =====================================================
+// PERINTAH TEKS LEWAT TCP (WiFi AP, port 3333)
+//
+// Protokol sama dengan versi Bluetooth lama:
+//  - stream CSV 20 Hz: t_ms,angle,pid,p,i,d,left,right,armed,fallen
+//  - perintah per baris: get | set key=value ... | fold | save | fall
+//  - balasan diawali '#': #OK, #ERR, #GET, #FALL ... #END FALL
+//
+// Semua I/O socket ada di tcpTask (core 0). loop() (core 1) tidak pernah
+// menyentuh socket. loop() hanya:
+//  - menyalin snapshot telemetri (publishStreamSample), dan
+//  - menjalankan perintah dari antrean (serviceTextCommands), seperti
+//    server.handleClient(), supaya semua perubahan parameter tetap di core 1.
+// Baris stream dibuang (tidak ditunggu) kalau buffer kirim TCP penuh.
+// Satu klien sekaligus; klien baru menggantikan klien lama.
+// =====================================================
+
+const uint16_t CMD_PORT = 3333;
+
+struct StreamSample {
+  uint32_t tMs;
+  float angle, pid, p, i, d;
+  int16_t left, right;
+  bool armed, fallen;
+};
+
+StreamSample streamSample = {};
+portMUX_TYPE streamMux = portMUX_INITIALIZER_UNLOCKED;
+
+const int CMD_LEN = 96;
+const int RESP_LEN = 256;
+
+struct CmdLine { char text[CMD_LEN]; };
+struct CmdResp { char text[RESP_LEN]; };
+
+QueueHandle_t cmdQ = NULL;    // tcpTask -> loop()
+QueueHandle_t respQ = NULL;   // loop() -> tcpTask
+
+uint32_t streamDropped = 0;   // ditambah dari dua core -> __atomic_fetch_add
+bool cmdReady = false;
+
+const unsigned long STREAM_MS = 50;   // 20 Hz
+const char STREAM_HEADER[] = "t_ms,angle,pid,p,i,d,left,right,armed,fallen\n";
+
+
+// Dipanggil dari controlStep() tiap langkah. Hanya salin ~40 byte.
+void publishStreamSample(float correctedAngle) {
+
+  if (!cmdReady) return;
+
+  StreamSample s;
+  s.tMs = millis();
+  s.angle = correctedAngle;
+  s.pid = pidOutput;
+  s.p = pTerm;
+  s.i = iTerm;
+  s.d = dTerm;
+  s.left = (int16_t)debugLeftMotor;
+  s.right = (int16_t)debugRightMotor;
+  s.armed = armed;
+  s.fallen = fallen;
+
+  portENTER_CRITICAL(&streamMux);
+  streamSample = s;
+  portEXIT_CRITICAL(&streamMux);
+}
+
+
+// "set kp=30 ki=0.1" -> pasangan key/value untuk processSet()
+struct LineArgs : ArgSource {
+
+  static const int MAX_ARGS = 8;
+  String keys[MAX_ARGS];
+  String vals[MAX_ARGS];
+  int n = 0;
+
+  bool add(const String &k, const String &v) {
+    if (n >= MAX_ARGS) return false;
+    keys[n] = k;
+    vals[n] = v;
+    n++;
+    return true;
+  }
+
+  bool has(const char* name) const override {
+    for (int k = 0; k < n; k++) if (keys[k] == name) return true;
+    return false;
+  }
+
+  String get(const char* name) const override {
+    for (int k = 0; k < n; k++) if (keys[k] == name) return vals[k];
+    return String();
+  }
+};
+
+// Key /api/set yang boleh lewat perintah teks. arm, motortest, calib, reset sengaja tidak ada.
+const char* const CMD_ALLOWED_KEYS[] = {
+  "kp", "ki", "kd", "balance", "offset", "mbias", "minpwm", "minpwmn", "fold", "save"
+};
+
+bool cmdKeyAllowed(const String &k) {
+  for (const char* a : CMD_ALLOWED_KEYS) if (k == a) return true;
+  return false;
+}
+
+
+// Dipanggil dari loop(): taruh balasan di antrean, buang kalau antrean penuh.
+void cmdReply(const char* fmt, ...) {
+
+  CmdResp r;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(r.text, sizeof(r.text) - 1, fmt, ap);
+  va_end(ap);
+  strcat(r.text, "\n");
+
+  if (xQueueSend(respQ, &r, 0) != pdTRUE) __atomic_fetch_add(&streamDropped, 1, __ATOMIC_RELAXED);
+}
+
+
+// Jalan di loop() (core 1)
+void handleTextCommand(const char* line) {
+
+  if (strcmp(line, "get") == 0) {
+    cmdReply("#GET kp=%.2f,ki=%.3f,kd=%.3f,minpwm=%d,minpwmn=%d,offset=%.2f,balance=%.2f,mbias=%.1f,"
+             "armed=%d,fallen=%d,dirty=%d,fallid=%lu,loopmax_us=%lu,ctrlmax_us=%lu,drop=%lu,"
+             "heap=%u,minheap=%u,mpufail=%lu,wdtrip=%lu",
+             Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
+             armed, fallen, settingsDirty, (unsigned long)fallId,
+             (unsigned long)loopMaxPeriodUs, (unsigned long)loopMaxExecUs, (unsigned long)streamDropped,
+             (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+             (unsigned long)mpuFailCount, (unsigned long)wdTripCount);
+    return;
+  }
+
+  LineArgs a;
+
+  if (strcmp(line, "fold") == 0 || strcmp(line, "save") == 0) {
+    a.add(line, "1");
+  }
+  else if (strncmp(line, "set ", 4) == 0) {
+
+    String rest = String(line + 4);
+    int pos = 0;
+
+    while (pos < (int)rest.length()) {
+
+      while (pos < (int)rest.length() && rest[pos] == ' ') pos++;
+      if (pos >= (int)rest.length()) break;
+
+      int end = rest.indexOf(' ', pos);
+      if (end < 0) end = rest.length();
+
+      String tok = rest.substring(pos, end);
+      pos = end;
+
+      int eq = tok.indexOf('=');
+      String k = eq < 0 ? tok : tok.substring(0, eq);
+      String v = eq < 0 ? String("1") : tok.substring(eq + 1);
+
+      if (!cmdKeyAllowed(k)) {
+        cmdReply("#ERR '%s' tidak diizinkan lewat perintah teks", k.c_str());
+        return;
+      }
+      if (!a.add(k, v)) {
+        cmdReply("#ERR terlalu banyak parameter");
+        return;
+      }
+    }
+
+    if (a.n == 0) {
+      cmdReply("#ERR format: set key=value [key=value ...]");
+      return;
+    }
+  }
+  else {
+    cmdReply("#ERR perintah tidak dikenal: %s", line);
+    return;
+  }
+
+  if (armed && (a.has("fold") || a.has("save"))) {
+    cmdReply("#ERR DISARM dulu (fold/save ditolak saat ARMED)");
+    return;
+  }
+
+  String msg;
+  int code = processSet(a, msg);
+
+  cmdReply("#%s %s", code == 200 ? "OK" : "ERR", msg.c_str());
+}
+
+
+// Dipanggil dari loop(): maksimal satu perintah per putaran
+void serviceTextCommands() {
+
+  if (!cmdReady) return;
+
+  CmdLine c;
+  if (xQueueReceive(cmdQ, &c, 0) == pdTRUE) handleTextCommand(c.text);
+}
+
+
+// ---------- Mulai dari sini hanya dijalankan di tcpTask (core 0) ----------
+
+int tcpClient = -1;
+
+
+void tcpCloseClient() {
+
+  if (tcpClient >= 0) {
+    shutdown(tcpClient, SHUT_RDWR);
+    close(tcpClient);
+    tcpClient = -1;
+  }
+}
+
+
+// Kirim semua byte; boleh menunggu (SO_SNDTIMEO 2 s), yang tertahan hanya tcpTask.
+bool tcpSendAll(const char* s, size_t len) {
+
+  while (len > 0 && tcpClient >= 0) {
+    int n = send(tcpClient, s, len, 0);
+    if (n <= 0) {
+      tcpCloseClient();
+      return false;
+    }
+    s += n;
+    len -= n;
+  }
+  return tcpClient >= 0;
+}
+
+
+// mayDrop = true : stream, dibuang kalau buffer kirim penuh.
+// mayDrop = false: balasan / dump, ditunggu sampai terkirim (atau klien diputus).
+bool tcpWrite(const char* s, bool mayDrop) {
+
+  if (tcpClient < 0) return false;
+
+  size_t len = strlen(s);
+
+  if (!mayDrop) return tcpSendAll(s, len);
+
+  int n = send(tcpClient, s, len, MSG_DONTWAIT);
+
+  if (n == (int)len) return true;
+
+  if (n < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      __atomic_fetch_add(&streamDropped, 1, __ATOMIC_RELAXED);
+      return false;
+    }
+    tcpCloseClient();
+    return false;
+  }
+
+  // Sebagian terkirim: selesaikan sisanya supaya baris CSV tidak terpotong
+  return tcpSendAll(s + n, len - n);
+}
+
+
+void cmdDumpFall() {
+
+  if (armed && !fallen) {
+    tcpWrite("#ERR Robot sedang balancing, coba lagi setelah jatuh atau DISARM\n", false);
+    return;
+  }
+
+  uint32_t id = fallId;
+  int len = fallLen;
+  char line[120];
+
+  snprintf(line, sizeof(line), "#FALL id=%lu n=%d\n", (unsigned long)id, len);
+  if (!tcpWrite(line, false)) return;
+  if (!tcpWrite(FALL_CSV_HEADER, false)) return;
+
+  for (int k = 0; k < len; k++) {
+    formatFallLine(k, len, line, sizeof(line));
+    if (!tcpWrite(line, false)) return;
+  }
+
+  // Robot bisa jatuh lagi selama dump (hanya kalau diberdirikan + jatuh lagi)
+  tcpWrite(fallId == id ? "#END FALL\n" : "#ERR rekaman tertimpa saat dikirim, ulangi 'fall'\n", false);
+}
+
+
+void tcpHandleLine(char* line) {
+
+  // buang spasi di awal/akhir
+  while (*line == ' ') line++;
+  int n = strlen(line);
+  while (n > 0 && line[n - 1] == ' ') line[--n] = '\0';
+  if (n == 0) return;
+
+  if (strcmp(line, "fall") == 0) {
+    cmdDumpFall();
+    return;
+  }
+
+  CmdLine c;
+  strncpy(c.text, line, sizeof(c.text) - 1);
+  c.text[sizeof(c.text) - 1] = '\0';
+
+  if (xQueueSend(cmdQ, &c, 0) != pdTRUE) {
+    tcpWrite("#ERR antrean perintah penuh\n", false);
+  }
+}
+
+
+void tcpTask(void*) {
+
+  int listenFd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+
+  if (listenFd < 0) {
+    Serial.println("[ERROR] TCP socket");
+    vTaskDelete(NULL);
+    return;
+  }
+
+  int one = 1;
+  setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(CMD_PORT);
+
+  if (bind(listenFd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(listenFd, 1) != 0) {
+    Serial.println("[ERROR] TCP bind/listen");
+    close(listenFd);
+    vTaskDelete(NULL);
+    return;
+  }
+
+  fcntl(listenFd, F_SETFL, fcntl(listenFd, F_GETFL, 0) | O_NONBLOCK);
+
+  char line[CMD_LEN];
+  int len = 0;
+  bool overflow = false;
+  unsigned long lastStream = millis();
+
+  for (;;) {
+
+    // Klien baru (menggantikan yang lama)
+    int fd = accept(listenFd, NULL, NULL);
+
+    if (fd >= 0) {
+
+      tcpCloseClient();
+      tcpClient = fd;
+
+      struct timeval tv = {2, 0};   // batas tunggu kirim untuk balasan/dump
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+      len = 0;
+      overflow = false;
+
+      CmdResp stale;
+      while (xQueueReceive(respQ, &stale, 0) == pdTRUE) {}   // balasan untuk klien lama
+
+      tcpWrite("#Ambalancing: get | set key=value | fold | save | fall\n", false);
+      tcpWrite(STREAM_HEADER, false);
+    }
+
+    // Terima perintah per baris
+    while (tcpClient >= 0) {
+
+      char buf[64];
+      int n = recv(tcpClient, buf, sizeof(buf), MSG_DONTWAIT);
+
+      if (n == 0) { tcpCloseClient(); break; }            // klien menutup
+      if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) tcpCloseClient();
+        break;
+      }
+
+      for (int k = 0; k < n; k++) {
+
+        char ch = buf[k];
+
+        if (ch == '\n' || ch == '\r') {
+          if (overflow) {
+            tcpWrite("#ERR baris terlalu panjang\n", false);
+          } else if (len > 0) {
+            line[len] = '\0';
+            tcpHandleLine(line);
+          }
+          len = 0;
+          overflow = false;
+        }
+        else if (len < CMD_LEN - 1) {
+          line[len++] = (char)tolower((unsigned char)ch);
+        }
+        else {
+          overflow = true;
+        }
+      }
+    }
+
+    // Balasan dari loop()
+    CmdResp r;
+    while (xQueueReceive(respQ, &r, 0) == pdTRUE) tcpWrite(r.text, false);
+
+    // Stream 20 Hz
+    unsigned long now = millis();
+
+    if (now - lastStream >= STREAM_MS) {
+
+      lastStream += STREAM_MS;
+      if (now - lastStream >= STREAM_MS) lastStream = now;   // tertinggal jauh: jangan kejar
+
+      if (tcpClient >= 0) {
+
+        StreamSample s;
+        portENTER_CRITICAL(&streamMux);
+        s = streamSample;
+        portEXIT_CRITICAL(&streamMux);
+
+        char out[120];
+        snprintf(out, sizeof(out), "%lu,%.2f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d\n",
+                 (unsigned long)s.tMs, s.angle, s.pid, s.p, s.i, s.d,
+                 s.left, s.right, s.armed, s.fallen);
+
+        tcpWrite(out, true);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+
+void initTextServer() {
+
+  cmdQ = xQueueCreate(4, sizeof(CmdLine));
+  respQ = xQueueCreate(4, sizeof(CmdResp));
+
+  if (!cmdQ || !respQ) {
+    Serial.println("[ERROR] TCP queue");
+    return;
+  }
+
+  cmdReady = true;   // sebelum task jalan, supaya snapshot sudah terisi
+
+  if (xTaskCreatePinnedToCore(tcpTask, "tcpCmd", 6144, NULL, 1, NULL, 0) != pdPASS) {
+    cmdReady = false;
+    Serial.println("[ERROR] TCP task");
+    return;
+  }
+
+  Serial.printf("[OK] Perintah teks TCP: 192.168.4.1:%u\n", CMD_PORT);
+}
+
+// =====================================================
 // SETUP
 // =====================================================
 
@@ -1524,6 +1984,9 @@ void setup() {
 
   // Web dashboard
   initWebServer();
+
+  // Perintah teks TCP (task sendiri di core 0)
+  initTextServer();
   printHeap("after WiFi");
 
 
@@ -1641,6 +2104,8 @@ void controlStep(unsigned long currentTime) {
   debugPIDOutput = pidOutput;
   debugGyro = gyroRate;
 
+  publishStreamSample(correctedAngle);
+
   // Debug serial tiap 50 ms, format Teleplot (>nama:nilai)
   if (millis() - lastDebug >= 50) {
 
@@ -1705,6 +2170,7 @@ void loop() {
   // Tugas non-kritis dikerjakan di sela-sela loop kontrol
   checkWiFiCommands();
   server.handleClient();
+  serviceTextCommands();
 
   // Heap tiap 5 detik selama 20 detik pertama
   if (millis() <= 21000 && millis() - lastHeapPrint >= 5000) {
