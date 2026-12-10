@@ -101,13 +101,13 @@ const int MAX_PWM = 255;
 // PARAMETER TUNING (default, bisa ditimpa dari flash)
 // =====================================================
 
-const float DEF_OFFSET   = 25.67;
-const float DEF_KP       = 30.0;
+const float DEF_OFFSET   = 27.89;
+const float DEF_KP       = 40.0;
 const float DEF_KI       = 0.0;
-const float DEF_KD       = 1.0;
+const float DEF_KD       = 0.4;
 // Min PWM (deadband) per motor dan per arah. Motor kiri = A, kanan = B.
-const int   DEF_MINPWML  = 100;   // kiri, arah + (perintah PWM positif)
-const int   DEF_MINPWMLN = 100;   // kiri, arah -
+const int   DEF_MINPWML  = 108;   // kiri, arah + (perintah PWM positif)
+const int   DEF_MINPWMLN = 108;   // kiri, arah -
 const int   DEF_MINPWMR  = 130;   // kanan, arah +
 const int   DEF_MINPWMRN = 130;   // kanan, arah -
 const float DEF_TRIM     = 0.0;
