@@ -105,8 +105,11 @@ const float DEF_OFFSET   = 25.67;
 const float DEF_KP       = 30.0;
 const float DEF_KI       = 0.0;
 const float DEF_KD       = 1.0;
-const int   DEF_MINPWM   = 55;    // arah + (perintah PWM positif)
-const int   DEF_MINPWMN  = 55;    // arah - (perintah PWM negatif)
+// Min PWM (deadband) per motor dan per arah. Motor kiri = A, kanan = B.
+const int   DEF_MINPWML  = 100;   // kiri, arah + (perintah PWM positif)
+const int   DEF_MINPWMLN = 100;   // kiri, arah -
+const int   DEF_MINPWMR  = 130;   // kanan, arah +
+const int   DEF_MINPWMRN = 130;   // kanan, arah -
 const float DEF_TRIM     = 0.0;
 const float DEF_MBIAS    = 0.0;   // persen, + = kurangi motor kiri (A), - = kurangi motor kanan (B)
 
@@ -114,8 +117,10 @@ float uprightOffset = DEF_OFFSET;
 float Kp = DEF_KP;
 float Ki = DEF_KI;
 float Kd = DEF_KD;
-int   minPWM = DEF_MINPWM;
-int   minPWMNeg = DEF_MINPWMN;
+int   minPWML  = DEF_MINPWML;
+int   minPWMLN = DEF_MINPWMLN;
+int   minPWMR  = DEF_MINPWMR;
+int   minPWMRN = DEF_MINPWMRN;
 float balanceTrim = DEF_TRIM;
 float motorBias = DEF_MBIAS;
 
@@ -248,8 +253,10 @@ void loadSettings() {
   Kp            = prefs.getFloat("kp", DEF_KP);
   Ki            = prefs.getFloat("ki", DEF_KI);
   Kd            = prefs.getFloat("kd", DEF_KD);
-  minPWM        = prefs.getInt("minpwm", DEF_MINPWM);
-  minPWMNeg     = prefs.getInt("minpwmn", minPWM);
+  minPWML       = prefs.getInt("minpwml", DEF_MINPWML);
+  minPWMLN      = prefs.getInt("minpwmln", DEF_MINPWMLN);
+  minPWMR       = prefs.getInt("minpwmr", DEF_MINPWMR);
+  minPWMRN      = prefs.getInt("minpwmrn", DEF_MINPWMRN);
   balanceTrim   = prefs.getFloat("trim", DEF_TRIM);
   motorBias     = prefs.getFloat("mbias", DEF_MBIAS);
 
@@ -267,8 +274,10 @@ void saveSettings() {
   prefs.putFloat("kp", Kp);
   prefs.putFloat("ki", Ki);
   prefs.putFloat("kd", Kd);
-  prefs.putInt("minpwm", minPWM);
-  prefs.putInt("minpwmn", minPWMNeg);
+  prefs.putInt("minpwml", minPWML);
+  prefs.putInt("minpwmln", minPWMLN);
+  prefs.putInt("minpwmr", minPWMR);
+  prefs.putInt("minpwmrn", minPWMRN);
   prefs.putFloat("trim", balanceTrim);
   prefs.putFloat("mbias", motorBias);
 
@@ -288,8 +297,10 @@ void resetSettings() {
   Kp = DEF_KP;
   Ki = DEF_KI;
   Kd = DEF_KD;
-  minPWM = DEF_MINPWM;
-  minPWMNeg = DEF_MINPWMN;
+  minPWML = DEF_MINPWML;
+  minPWMLN = DEF_MINPWMLN;
+  minPWMR = DEF_MINPWMR;
+  minPWMRN = DEF_MINPWMRN;
   balanceTrim = DEF_TRIM;
   motorBias = DEF_MBIAS;
 
@@ -301,12 +312,13 @@ void resetSettings() {
 // MOTOR CONTROL
 // =====================================================
 
-int applyDeadband(int speed) {
+// floorPos/floorNeg = min PWM motor ini untuk arah + / -
+int applyDeadband(int speed, int floorPos, int floorNeg) {
 
   if (speed == 0) return 0;
 
   int mag = constrain(abs(speed), 1, MAX_PWM);
-  int floorPWM = speed > 0 ? minPWM : minPWMNeg;
+  int floorPWM = speed > 0 ? floorPos : floorNeg;
 
   mag = map(mag, 1, MAX_PWM, floorPWM, MAX_PWM);
 
@@ -344,8 +356,8 @@ void driveRobot(int balancePWM, int turnPWM) {
   if (motorBias > 0) leftSpeed *= (1.0 - motorBias / 100.0);
   if (motorBias < 0) rightSpeed *= (1.0 + motorBias / 100.0);
 
-  int l = applyDeadband((int)leftSpeed);
-  int r = applyDeadband((int)rightSpeed);
+  int l = applyDeadband((int)leftSpeed, minPWML, minPWMLN);
+  int r = applyDeadband((int)rightSpeed, minPWMR, minPWMRN);
 
   debugLeftMotor = l;
   debugRightMotor = r;
@@ -773,8 +785,10 @@ const PARAMS = [
   {id:'ki',      label:'Ki',                    step:0.1,  dec:2},
   {id:'balance', label:'Balance trim (°)',      step:0.5,  dec:1},
   {id:'offset',  label:'Offset (°)',            step:0.5,  dec:2},
-  {id:'minpwm',  label:'Min PWM arah +',        step:5,    dec:0},
-  {id:'minpwmn', label:'Min PWM arah −',        step:5,    dec:0},
+  {id:'minpwml', label:'Min PWM kiri +',        step:5,    dec:0},
+  {id:'minpwmln',label:'Min PWM kiri −',        step:5,    dec:0},
+  {id:'minpwmr', label:'Min PWM kanan +',       step:5,    dec:0},
+  {id:'minpwmrn',label:'Min PWM kanan −',       step:5,    dec:0},
   {id:'mbias',   label:'Bias motor (%)',        step:1,    dec:0}
 ];
 
@@ -1062,7 +1076,9 @@ function stopSweep() {
 function sweepHit() {
   if (!sweep) return;
   const v = Math.max(0, sweep.pwm - 5);
-  const id = sweep.sign > 0 ? 'minpwm' : 'minpwmn';
+  const side = $('tSide').value;
+  const base = side == 1 ? 'minpwml' : side == 2 ? 'minpwmr' : 'minpwm';
+  const id = base + (sweep.sign > 0 ? '' : 'n');
   const sgn = sweep.sign;
   stopSweep();
   $('sweepVal').textContent = 'Min PWM arah ' + (sgn > 0 ? '+' : '−') + ' = ' + v;
@@ -1072,7 +1088,7 @@ function sweepHit() {
 // ---------- rekam live ----------
 let recording = false, recRows = [], recT0 = 0;
 const REC_COLS = ['t','pitch','fpitch','angle','target','pid','pterm','iterm','dterm','gyro','left','right',
-                  'kp','ki','kd','minpwm','minpwmn','offset','balance','mbias','armed','fallen'];
+                  'kp','ki','kd','minpwml','minpwmln','minpwmr','minpwmrn','offset','balance','mbias','armed','fallen'];
 function toggleRec() {
   recording = !recording;
   if (recording) { recRows = []; recT0 = performance.now(); }
@@ -1285,14 +1301,22 @@ int processSet(const ArgSource &a, String &msg) {
   if (!applyFloatParam(a, "balance", balanceTrim, -5.0, 5.0, "Balance trim", msg)) return 400;
   if (!applyFloatParam(a, "offset", uprightOffset, -90.0, 90.0, "Offset", msg)) return 400;
   if (!applyFloatParam(a, "mbias", motorBias, -30.0, 30.0, "Bias motor", msg)) return 400;
-  if (!applyIntParam(a, "minpwm", minPWM, 0, 150, "Min PWM arah +", msg)) return 400;
-  if (!applyIntParam(a, "minpwmn", minPWMNeg, 0, 150, "Min PWM arah -", msg)) return 400;
+  // minpwm / minpwmn = singkatan: set kedua motor untuk arah itu
+  if (!applyIntParam(a, "minpwm", minPWML, 0, 200, "Min PWM arah +", msg)) return 400;
+  if (a.has("minpwm")) minPWMR = minPWML;
+  if (!applyIntParam(a, "minpwmn", minPWMLN, 0, 200, "Min PWM arah -", msg)) return 400;
+  if (a.has("minpwmn")) minPWMRN = minPWMLN;
+  if (!applyIntParam(a, "minpwml", minPWML, 0, 200, "Min PWM kiri +", msg)) return 400;
+  if (!applyIntParam(a, "minpwmln", minPWMLN, 0, 200, "Min PWM kiri -", msg)) return 400;
+  if (!applyIntParam(a, "minpwmr", minPWMR, 0, 200, "Min PWM kanan +", msg)) return 400;
+  if (!applyIntParam(a, "minpwmrn", minPWMRN, 0, 200, "Min PWM kanan -", msg)) return 400;
 
   if (Ki != oldKi) integral = 0;
 
   if (a.has("kp") || a.has("ki") || a.has("kd") ||
       a.has("balance") || a.has("offset") || a.has("minpwm") ||
-      a.has("minpwmn") || a.has("mbias")) {
+      a.has("minpwmn") || a.has("minpwml") || a.has("minpwmln") ||
+      a.has("minpwmr") || a.has("minpwmrn") || a.has("mbias")) {
     msg = "Diterapkan";
   }
 
@@ -1407,7 +1431,7 @@ void serviceWebSet() {
 
 void handleTelemetry() {
 
-  char json[1100];
+  char json[1300];
 
   bool balancing = armed && !fallen;
   unsigned long signalAge = hasReceivedPacket ? millis() - lastPacketTime : 999999UL;
@@ -1431,8 +1455,10 @@ void handleTelemetry() {
     "\"kp\":%.2f,"
     "\"ki\":%.3f,"
     "\"kd\":%.3f,"
-    "\"minpwm\":%d,"
-    "\"minpwmn\":%d,"
+    "\"minpwml\":%d,"
+    "\"minpwmln\":%d,"
+    "\"minpwmr\":%d,"
+    "\"minpwmrn\":%d,"
     "\"offset\":%.2f,"
     "\"balance\":%.2f,"
     "\"mbias\":%.1f,"
@@ -1462,8 +1488,10 @@ void handleTelemetry() {
     targetAngle,
     turnOffset,
     Kp, Ki, Kd,
-    minPWM,
-    minPWMNeg,
+    minPWML,
+    minPWMLN,
+    minPWMR,
+    minPWMRN,
     uprightOffset,
     balanceTrim,
     motorBias,
@@ -1592,7 +1620,7 @@ StreamSample streamSample = {};
 portMUX_TYPE streamMux = portMUX_INITIALIZER_UNLOCKED;
 
 const int CMD_LEN = 96;
-const int RESP_LEN = 320;
+const int RESP_LEN = 384;
 
 struct CmdLine { char text[CMD_LEN]; };
 struct CmdResp { char text[RESP_LEN]; };
@@ -1632,7 +1660,8 @@ void publishStreamSample(float correctedAngle) {
 
 // Key /api/set yang boleh lewat perintah teks. arm, motortest, calib, reset sengaja tidak ada.
 const char* const CMD_ALLOWED_KEYS[] = {
-  "kp", "ki", "kd", "balance", "offset", "mbias", "minpwm", "minpwmn", "fold", "save"
+  "kp", "ki", "kd", "balance", "offset", "mbias", "minpwm", "minpwmn",
+  "minpwml", "minpwmln", "minpwmr", "minpwmrn", "fold", "save"
 };
 
 bool cmdKeyAllowed(const String &k) {
@@ -1677,10 +1706,11 @@ const char* resetReasonName() {
 void handleTextCommand(const char* line) {
 
   if (strcmp(line, "get") == 0) {
-    cmdReply("#GET kp=%.2f,ki=%.3f,kd=%.3f,minpwm=%d,minpwmn=%d,offset=%.2f,balance=%.2f,mbias=%.1f,"
+    cmdReply("#GET kp=%.2f,ki=%.3f,kd=%.3f,minpwml=%d,minpwmln=%d,minpwmr=%d,minpwmrn=%d,"
+             "offset=%.2f,balance=%.2f,mbias=%.1f,"
              "armed=%d,fallen=%d,dirty=%d,fallid=%lu,loopmax_us=%lu,ctrlmax_us=%lu,drop=%lu,"
              "heap=%u,minheap=%u,mpufail=%lu,wdtrip=%lu,uptime_ms=%lu,reset=%s",
-             Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
+             Kp, Ki, Kd, minPWML, minPWMLN, minPWMR, minPWMRN, uprightOffset, balanceTrim, motorBias,
              armed, fallen, settingsDirty, (unsigned long)fallId,
              (unsigned long)loopMaxPeriodUs, (unsigned long)loopMaxExecUs, (unsigned long)streamDropped,
              (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
@@ -2048,8 +2078,8 @@ void setup() {
 
   // Parameter dari flash
   loadSettings();
-  Serial.printf("[OK] Settings: Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f\n",
-                Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias);
+  Serial.printf("[OK] Settings: Kp=%.2f Ki=%.3f Kd=%.3f minPWM L=%d/%d R=%d/%d offset=%.2f trim=%.2f mbias=%.1f\n",
+                Kp, Ki, Kd, minPWML, minPWMLN, minPWMR, minPWMRN, uprightOffset, balanceTrim, motorBias);
 
   // WiFi AP
   if (WiFi.softAP(AP_SSID, AP_PASS)) {
@@ -2282,8 +2312,8 @@ void loop() {
 
     lastStatusPrint = millis();
 
-    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d heap=%u min=%u mpufail=%lu wdtrip=%lu\n",
-                  armed, fallen, Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
+    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM L=%d/%d R=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d heap=%u min=%u mpufail=%lu wdtrip=%lu\n",
+                  armed, fallen, Kp, Ki, Kd, minPWML, minPWMLN, minPWMR, minPWMRN, uprightOffset, balanceTrim, motorBias,
                   fallsPos, fallsNeg, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                   (unsigned long)mpuFailCount, (unsigned long)wdTripCount);
   }
