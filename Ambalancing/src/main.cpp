@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <fcntl.h>
 #include <lwip/sockets.h>
+#include <esp_system.h>
 
 // =====================================================
 // AMBALANCING MK2 - revisi 3 (tuning + diagnosis dari web)
@@ -1591,7 +1592,7 @@ StreamSample streamSample = {};
 portMUX_TYPE streamMux = portMUX_INITIALIZER_UNLOCKED;
 
 const int CMD_LEN = 96;
-const int RESP_LEN = 256;
+const int RESP_LEN = 320;
 
 struct CmdLine { char text[CMD_LEN]; };
 struct CmdResp { char text[RESP_LEN]; };
@@ -1654,18 +1655,37 @@ void cmdReply(const char* fmt, ...) {
 }
 
 
+// Alasan reset terakhir (esp_reset_reason), untuk mendeteksi reboot tanpa USB
+const char* resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
+
 // Jalan di loop() (core 1)
 void handleTextCommand(const char* line) {
 
   if (strcmp(line, "get") == 0) {
     cmdReply("#GET kp=%.2f,ki=%.3f,kd=%.3f,minpwm=%d,minpwmn=%d,offset=%.2f,balance=%.2f,mbias=%.1f,"
              "armed=%d,fallen=%d,dirty=%d,fallid=%lu,loopmax_us=%lu,ctrlmax_us=%lu,drop=%lu,"
-             "heap=%u,minheap=%u,mpufail=%lu,wdtrip=%lu",
+             "heap=%u,minheap=%u,mpufail=%lu,wdtrip=%lu,uptime_ms=%lu,reset=%s",
              Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
              armed, fallen, settingsDirty, (unsigned long)fallId,
              (unsigned long)loopMaxPeriodUs, (unsigned long)loopMaxExecUs, (unsigned long)streamDropped,
              (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
-             (unsigned long)mpuFailCount, (unsigned long)wdTripCount);
+             (unsigned long)mpuFailCount, (unsigned long)wdTripCount,
+             (unsigned long)millis(), resetReasonName());
     return;
   }
 
@@ -2012,6 +2032,7 @@ void setup() {
 
   Serial.println();
   Serial.println("===== STARTING BALANCING ROBOT MK2 =====");
+  Serial.printf("[BOOT] reset reason: %s\n", resetReasonName());
 
   // Motor PWM dulu, supaya motor pasti diam sejak awal
   bool p1 = ledcAttach(A1A, PWM_FREQ, PWM_RESOLUTION);
