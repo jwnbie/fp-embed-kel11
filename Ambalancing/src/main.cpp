@@ -215,6 +215,21 @@ unsigned long previousTime = 0;
 const unsigned long LOOP_TIME = 5000; // 200 Hz
 
 // =====================================================
+// SAFETY WATCHDOG MOTOR
+// Task terpisah (core 0): kalau langkah kontrol tidak selesai > 50 ms
+// (loop() macet atau MPU gagal dibaca), semua PWM motor dipaksa 0.
+// =====================================================
+
+const uint32_t WATCHDOG_US = 50000;
+
+volatile uint32_t lastControlUs = 0;   // akhir langkah kontrol terakhir yang sukses
+volatile bool wdTripped = false;       // diset watchdog, dibersihkan loop()
+volatile uint32_t wdTripCount = 0;
+uint32_t mpuFailCount = 0;             // jumlah readMPU() gagal sejak boot
+
+void motorWatchdogTask(void*);         // didefinisikan di dekat loop()
+
+// =====================================================
 // SETTINGS (FLASH / NVS)
 // =====================================================
 
@@ -1949,6 +1964,13 @@ void setup() {
   gyroFiltered = 0;
   previousTime = micros();
 
+  // Watchdog motor mulai setelah semua inisialisasi
+  lastControlUs = micros();
+  if (xTaskCreatePinnedToCore(motorWatchdogTask, "motorWD", 2048, NULL, 10, NULL, 0) != pdPASS) {
+    haltWithError("[ERROR] Motor watchdog task");
+  }
+  Serial.println("[OK] Motor watchdog 50 ms");
+
   printHeap("ready");
   Serial.println("===== READY - ARM motor dari dashboard =====");
 }
@@ -1957,107 +1979,146 @@ void setup() {
 // MAIN LOOP
 // =====================================================
 
+// Satu langkah kontrol 200 Hz. return di tengah = langkah dilewati (motor sudah dimatikan).
+void controlStep(unsigned long currentTime) {
+
+  uint32_t periodUs = currentTime - previousTime;
+
+  float dt = (currentTime - previousTime) / 1000000.0;
+  previousTime = currentTime;
+
+  if (dt > 0.02) dt = 0.02;   // jaga-jaga kalau loop sempat tertunda
+
+  if (!readMPU()) {
+    mpuFailCount++;
+    stopMotors();
+    integral = 0;
+    return;   // hanya keluar dari controlStep(); tugas lain di loop() tetap jalan
+  }
+
+  lastControlUs = micros();   // langkah ini jalan: watchdog jangan memutus motor
+
+  // Watchdog sempat memutus motor: anggap jatuh, tunggu robot tegak lagi
+  if (wdTripped) {
+    wdTripped = false;
+    fallen = true;
+    integral = 0;
+  }
+
+  calculatePitch(dt);
+
+  float correctedAngle = filteredPitch - uprightOffset;
+
+  // Status jatuh / tegak
+  if (fabs(correctedAngle) > FALL_ANGLE) {
+    fallen = true;
+  }
+  else if (fallen && fabs(correctedAngle) < REARM_ANGLE) {
+    fallen = false;
+    integral = 0;
+  }
+
+  calculatePID(dt);
+
+  bool balancing = armed && !fallen;
+
+  // Mulai sesi berdiri baru
+  if (balancing && !wasBalancing) {
+    runStartMs = millis();
+    ringHead = 0;
+    ringCount = 0;
+  }
+
+  if (balancing) {
+    driveRobot((int)pidOutput, (int)turnOffset);
+  }
+  else if (millis() < motorTestUntil) {
+    runMotorTest();
+  }
+  else {
+    stopMotors();
+    integral = 0;
+  }
+
+  // Perekam jatuh: 100 Hz selama balancing
+  if (balancing) {
+    logToggle = !logToggle;
+    if (logToggle) logSample(correctedAngle);
+  }
+
+  // Robot jatuh (bukan karena DISARM): bekukan rekaman
+  if (wasBalancing && !balancing && armed && fallen) {
+    freezeFall(correctedAngle);
+  }
+
+  wasBalancing = balancing;
+
+  debugPitch = pitch;
+  debugCorrectedAngle = correctedAngle;
+  debugPIDOutput = pidOutput;
+  debugGyro = gyroRate;
+
+  publishBtSample(correctedAngle);
+
+  // Debug serial tiap 50 ms, format Teleplot (>nama:nilai)
+  if (millis() - lastDebug >= 50) {
+
+    lastDebug = millis();
+
+    char buf[180];
+
+    snprintf(buf, sizeof(buf),
+      ">Pitch:%.2f,Corrected:%.2f,Target:%.2f,PID:%.1f,P:%.1f,I:%.1f,D:%.1f,Gyro:%.2f,L:%d,R:%d",
+      pitch, correctedAngle, targetAngle, pidOutput, pTerm, iTerm, dTerm, gyroRate,
+      debugLeftMotor, debugRightMotor);
+
+    Serial.println(buf);
+  }
+
+  // Statistik waktu loop (untuk perintah BT "get")
+  uint32_t execUs = micros() - currentTime;
+  if (periodUs > curMaxPeriodUs) curMaxPeriodUs = periodUs;
+  if (execUs > curMaxExecUs) curMaxExecUs = execUs;
+
+  if (millis() - loopStatsStart >= 1000) {
+    loopStatsStart = millis();
+    loopMaxPeriodUs = curMaxPeriodUs;
+    loopMaxExecUs = curMaxExecUs;
+    curMaxPeriodUs = 0;
+    curMaxExecUs = 0;
+  }
+
+  lastControlUs = micros();
+}
+
+
+void motorWatchdogTask(void*) {
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    if (micros() - lastControlUs > WATCHDOG_US) {
+      // Paksa semua PWM 0 selama langkah kontrol belum jalan lagi
+      ledcWrite(A1A, 0);
+      ledcWrite(A1B, 0);
+      ledcWrite(B1A, 0);
+      ledcWrite(B1B, 0);
+
+      if (!wdTripped) {
+        wdTripped = true;
+        wdTripCount = wdTripCount + 1;   // hanya task ini yang menulis
+      }
+    }
+  }
+}
+
+
 void loop() {
 
   unsigned long currentTime = micros();
 
   if (currentTime - previousTime >= LOOP_TIME) {
-
-    uint32_t periodUs = currentTime - previousTime;
-
-    float dt = (currentTime - previousTime) / 1000000.0;
-    previousTime = currentTime;
-
-    if (dt > 0.02) dt = 0.02;   // jaga-jaga kalau loop sempat tertunda
-
-    if (!readMPU()) {
-      stopMotors();
-      integral = 0;
-      return;
-    }
-
-    calculatePitch(dt);
-
-    float correctedAngle = filteredPitch - uprightOffset;
-
-    // Status jatuh / tegak
-    if (fabs(correctedAngle) > FALL_ANGLE) {
-      fallen = true;
-    }
-    else if (fallen && fabs(correctedAngle) < REARM_ANGLE) {
-      fallen = false;
-      integral = 0;
-    }
-
-    calculatePID(dt);
-
-    bool balancing = armed && !fallen;
-
-    // Mulai sesi berdiri baru
-    if (balancing && !wasBalancing) {
-      runStartMs = millis();
-      ringHead = 0;
-      ringCount = 0;
-    }
-
-    if (balancing) {
-      driveRobot((int)pidOutput, (int)turnOffset);
-    }
-    else if (millis() < motorTestUntil) {
-      runMotorTest();
-    }
-    else {
-      stopMotors();
-      integral = 0;
-    }
-
-    // Perekam jatuh: 100 Hz selama balancing
-    if (balancing) {
-      logToggle = !logToggle;
-      if (logToggle) logSample(correctedAngle);
-    }
-
-    // Robot jatuh (bukan karena DISARM): bekukan rekaman
-    if (wasBalancing && !balancing && armed && fallen) {
-      freezeFall(correctedAngle);
-    }
-
-    wasBalancing = balancing;
-
-    debugPitch = pitch;
-    debugCorrectedAngle = correctedAngle;
-    debugPIDOutput = pidOutput;
-    debugGyro = gyroRate;
-
-    publishBtSample(correctedAngle);
-
-    // Debug serial tiap 50 ms, format Teleplot (>nama:nilai)
-    if (millis() - lastDebug >= 50) {
-
-      lastDebug = millis();
-
-      char buf[180];
-
-      snprintf(buf, sizeof(buf),
-        ">Pitch:%.2f,Corrected:%.2f,Target:%.2f,PID:%.1f,P:%.1f,I:%.1f,D:%.1f,Gyro:%.2f,L:%d,R:%d",
-        pitch, correctedAngle, targetAngle, pidOutput, pTerm, iTerm, dTerm, gyroRate,
-        debugLeftMotor, debugRightMotor);
-
-      Serial.println(buf);
-    }
-
-    // Statistik waktu loop (untuk perintah BT "get")
-    uint32_t execUs = micros() - currentTime;
-    if (periodUs > curMaxPeriodUs) curMaxPeriodUs = periodUs;
-    if (execUs > curMaxExecUs) curMaxExecUs = execUs;
-
-    if (millis() - loopStatsStart >= 1000) {
-      loopStatsStart = millis();
-      loopMaxPeriodUs = curMaxPeriodUs;
-      loopMaxExecUs = curMaxExecUs;
-      curMaxPeriodUs = 0;
-      curMaxExecUs = 0;
-    }
+    controlStep(currentTime);
   }
 
   // Tugas non-kritis dikerjakan di sela-sela loop kontrol
@@ -2078,8 +2139,9 @@ void loop() {
 
     lastStatusPrint = millis();
 
-    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d heap=%u min=%u\n",
+    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d heap=%u min=%u mpufail=%lu wdtrip=%lu\n",
                   armed, fallen, Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
-                  fallsPos, fallsNeg, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+                  fallsPos, fallsNeg, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+                  (unsigned long)mpuFailCount, (unsigned long)wdTripCount);
   }
 }
