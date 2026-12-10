@@ -6,6 +6,10 @@
 #include <WiFiUdp.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <BluetoothSerial.h>
+#include <esp_bt.h>
+#include <esp_bt_device.h>
+#include <stdarg.h>
 
 // =====================================================
 // AMBALANCING MK2 - revisi 3 (tuning + diagnosis dari web)
@@ -20,6 +24,8 @@
 //  - Tes motor & pencari deadband otomatis, terpisah arah + dan -
 //  - Min PWM terpisah untuk arah + dan -
 //  - Rekam data live dari browser + download CSV
+//  - Bluetooth Classic "Ambalancing_BT": stream CSV 20 Hz + perintah
+//    get / set key=value / fold / save / fall (lihat bagian BLUETOOTH)
 //
 // Nilai default di bawah hanya dipakai kalau flash masih kosong
 // atau setelah tombol "Reset default".
@@ -139,10 +145,20 @@ bool fallen = true;    // mulai dalam status "jatuh" sampai robot tegak
 // PEREKAM JATUH (black box)
 // =====================================================
 
+// Disimpan sebagai int16 fixed-point supaya hemat RAM (18 B, bukan 32 B per sampel):
+// angle/target/gyro x100 (0.01), pid/p/i/d x10 (0.1). Nilai di luar int16 dipotong.
 struct LogSample {
-  float angle, target, pid, p, i, d, gyro;
+  int16_t angle, target, pid, p, i, d, gyro;
   int16_t left, right;
 };
+
+inline int16_t packFixed(float v, float scale) {
+  float x = v * scale;
+  if (!(x == x)) return 0;                 // NaN
+  if (x > 32767.0f) return 32767;
+  if (x < -32768.0f) return -32768;
+  return (int16_t)lroundf(x);
+}
 
 const int LOG_N = 300;            // 3 detik @ 100 Hz
 LogSample ringBuf[LOG_N];
@@ -182,6 +198,14 @@ int debugRightMotor = 0;
 
 unsigned long lastDebug = 0;
 unsigned long lastStatusPrint = 0;
+unsigned long lastHeapPrint = 0;
+
+void printHeap(const char* stage) {
+  Serial.printf("[HEAP] %-12s free=%u largest=%u min=%u\n", stage,
+                (unsigned)ESP.getFreeHeap(),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                (unsigned)ESP.getMinFreeHeap());
+}
 
 // =====================================================
 // CONTROL TIMING
@@ -462,13 +486,13 @@ void logSample(float correctedAngle) {
 
   LogSample &s = ringBuf[ringHead];
 
-  s.angle = correctedAngle;
-  s.target = targetAngle;
-  s.pid = pidOutput;
-  s.p = pTerm;
-  s.i = iTerm;
-  s.d = dTerm;
-  s.gyro = gyroRate;
+  s.angle = packFixed(correctedAngle, 100);
+  s.target = packFixed(targetAngle, 100);
+  s.pid = packFixed(pidOutput, 10);
+  s.p = packFixed(pTerm, 10);
+  s.i = packFixed(iTerm, 10);
+  s.d = packFixed(dTerm, 10);
+  s.gyro = packFixed(gyroRate, 100);
   s.left = debugLeftMotor;
   s.right = debugRightMotor;
 
@@ -1108,11 +1132,24 @@ void handleRoot() {
 }
 
 
-bool getFloatArgument(const char* name, float &value, float minValue, float maxValue) {
+// Sumber argumen untuk processSet(): query string web atau baris perintah BT.
+// Dengan ini logika /api/set cuma ada satu, dipakai web dan Bluetooth.
+struct ArgSource {
+  virtual bool has(const char* name) const = 0;
+  virtual String get(const char* name) const = 0;
+};
 
-  if (!server.hasArg(name)) return false;
+struct WebArgs : ArgSource {
+  bool has(const char* name) const override { return server.hasArg(name); }
+  String get(const char* name) const override { return server.arg(name); }
+};
 
-  String input = server.arg(name);
+
+bool getFloatArgument(const ArgSource &a, const char* name, float &value, float minValue, float maxValue) {
+
+  if (!a.has(name)) return false;
+
+  String input = a.get(name);
   if (input.length() == 0) return false;
 
   char* endPtr;
@@ -1128,15 +1165,15 @@ bool getFloatArgument(const char* name, float &value, float minValue, float maxV
 }
 
 
-// Satu parameter float: validasi + terapkan. Return false kalau sudah kirim error.
-bool applyFloatParam(const char* name, float &target, float minV, float maxV, const char* label) {
+// Satu parameter float: validasi + terapkan. Return false (dan isi msg) kalau tidak valid.
+bool applyFloatParam(const ArgSource &a, const char* name, float &target, float minV, float maxV,
+                     const char* label, String &msg) {
 
-  if (!server.hasArg(name)) return true;
+  if (!a.has(name)) return true;
 
   float v;
-  if (!getFloatArgument(name, v, minV, maxV)) {
-    String msg = String("Nilai ") + label + " tidak valid (" + String(minV, 1) + " s/d " + String(maxV, 1) + ")";
-    server.send(400, "text/plain", msg);
+  if (!getFloatArgument(a, name, v, minV, maxV)) {
+    msg = String("Nilai ") + label + " tidak valid (" + String(minV, 1) + " s/d " + String(maxV, 1) + ")";
     return false;
   }
 
@@ -1146,14 +1183,14 @@ bool applyFloatParam(const char* name, float &target, float minV, float maxV, co
 }
 
 
-bool applyIntParam(const char* name, int &target, float minV, float maxV, const char* label) {
+bool applyIntParam(const ArgSource &a, const char* name, int &target, float minV, float maxV,
+                   const char* label, String &msg) {
 
-  if (!server.hasArg(name)) return true;
+  if (!a.has(name)) return true;
 
   float v;
-  if (!getFloatArgument(name, v, minV, maxV)) {
-    String msg = String("Nilai ") + label + " tidak valid (" + String(minV, 0) + " s/d " + String(maxV, 0) + ")";
-    server.send(400, "text/plain", msg);
+  if (!getFloatArgument(a, name, v, minV, maxV)) {
+    msg = String("Nilai ") + label + " tidak valid (" + String(minV, 0) + " s/d " + String(maxV, 0) + ")";
     return false;
   }
 
@@ -1163,58 +1200,60 @@ bool applyIntParam(const char* name, int &target, float minV, float maxV, const 
 }
 
 
-void handleSetParameters() {
+// Logika /api/set. Return kode HTTP (200 / 400), pesan di msg.
+// Harus dipanggil dari loop() (core 1), bukan dari task lain.
+int processSet(const ArgSource &a, String &msg) {
 
-  String msg = "OK";
+  msg = "OK";
 
   // --- Tes motor ---
-  if (server.hasArg("motortest")) {
+  if (a.has("motortest")) {
 
     if (armed) {
-      server.send(400, "text/plain", "DISARM dulu sebelum tes motor");
-      return;
+      msg = "DISARM dulu sebelum tes motor";
+      return 400;
     }
 
     float pwm = 0, ms = 1000, side = 0;
 
-    if (!getFloatArgument("pwm", pwm, -255, 255)) {
-      server.send(400, "text/plain", "PWM tes tidak valid (-255 s/d 255)");
-      return;
+    if (!getFloatArgument(a, "pwm", pwm, -255, 255)) {
+      msg = "PWM tes tidak valid (-255 s/d 255)";
+      return 400;
     }
-    if (server.hasArg("ms")) getFloatArgument("ms", ms, 20, 3000);
-    if (server.hasArg("side")) getFloatArgument("side", side, 0, 2);
+    if (a.has("ms")) getFloatArgument(a, "ms", ms, 20, 3000);
+    if (a.has("side")) getFloatArgument(a, "side", side, 0, 2);
 
     motorTestPWM = (int)pwm;
     motorTestSide = (int)side;
     motorTestUntil = (pwm == 0) ? 0 : millis() + (unsigned long)ms;
 
-    server.send(200, "text/plain", pwm == 0 ? "Tes motor berhenti" : "Tes motor PWM " + String((int)pwm));
-    return;
+    msg = pwm == 0 ? String("Tes motor berhenti") : "Tes motor PWM " + String((int)pwm);
+    return 200;
   }
 
   // --- Parameter tuning ---
   float oldKi = Ki;
 
-  if (!applyFloatParam("kp", Kp, 0.0, 200.0, "Kp")) return;
-  if (!applyFloatParam("ki", Ki, 0.0, 20.0, "Ki")) return;
-  if (!applyFloatParam("kd", Kd, 0.0, 20.0, "Kd")) return;
-  if (!applyFloatParam("balance", balanceTrim, -5.0, 5.0, "Balance trim")) return;
-  if (!applyFloatParam("offset", uprightOffset, -90.0, 90.0, "Offset")) return;
-  if (!applyFloatParam("mbias", motorBias, -30.0, 30.0, "Bias motor")) return;
-  if (!applyIntParam("minpwm", minPWM, 0, 150, "Min PWM arah +")) return;
-  if (!applyIntParam("minpwmn", minPWMNeg, 0, 150, "Min PWM arah -")) return;
+  if (!applyFloatParam(a, "kp", Kp, 0.0, 200.0, "Kp", msg)) return 400;
+  if (!applyFloatParam(a, "ki", Ki, 0.0, 20.0, "Ki", msg)) return 400;
+  if (!applyFloatParam(a, "kd", Kd, 0.0, 20.0, "Kd", msg)) return 400;
+  if (!applyFloatParam(a, "balance", balanceTrim, -5.0, 5.0, "Balance trim", msg)) return 400;
+  if (!applyFloatParam(a, "offset", uprightOffset, -90.0, 90.0, "Offset", msg)) return 400;
+  if (!applyFloatParam(a, "mbias", motorBias, -30.0, 30.0, "Bias motor", msg)) return 400;
+  if (!applyIntParam(a, "minpwm", minPWM, 0, 150, "Min PWM arah +", msg)) return 400;
+  if (!applyIntParam(a, "minpwmn", minPWMNeg, 0, 150, "Min PWM arah -", msg)) return 400;
 
   if (Ki != oldKi) integral = 0;
 
-  if (server.hasArg("kp") || server.hasArg("ki") || server.hasArg("kd") ||
-      server.hasArg("balance") || server.hasArg("offset") || server.hasArg("minpwm") ||
-      server.hasArg("minpwmn") || server.hasArg("mbias")) {
+  if (a.has("kp") || a.has("ki") || a.has("kd") ||
+      a.has("balance") || a.has("offset") || a.has("minpwm") ||
+      a.has("minpwmn") || a.has("mbias")) {
     msg = "Diterapkan";
   }
 
   // --- ARM / DISARM ---
-  if (server.hasArg("arm")) {
-    armed = server.arg("arm") == "1";
+  if (a.has("arm")) {
+    armed = a.get("arm") == "1";
     fallen = true;        // tunggu robot tegak dulu
     integral = 0;
     motorTestUntil = 0;
@@ -1223,7 +1262,7 @@ void handleSetParameters() {
   }
 
   // --- Gabung trim ke offset ---
-  if (server.hasArg("fold")) {
+  if (a.has("fold")) {
     uprightOffset += balanceTrim;
     balanceTrim = 0;
     integral = 0;
@@ -1232,31 +1271,41 @@ void handleSetParameters() {
   }
 
   // --- Aksi yang hanya boleh saat DISARM ---
-  bool needDisarm = server.hasArg("calib") || server.hasArg("save") || server.hasArg("reset");
+  bool needDisarm = a.has("calib") || a.has("save") || a.has("reset");
 
   if (needDisarm && armed) {
-    server.send(400, "text/plain", "DISARM dulu");
-    return;
+    msg = "DISARM dulu";
+    return 400;
   }
 
-  if (server.hasArg("calib")) {
+  if (a.has("calib")) {
     uprightOffset = filteredPitch;
     integral = 0;
     settingsDirty = true;
     msg = "Offset = " + String(uprightOffset, 2) + ". Jangan lupa simpan.";
   }
 
-  if (server.hasArg("save")) {
+  if (a.has("save")) {
     saveSettings();
     msg = "Tersimpan ke flash";
   }
 
-  if (server.hasArg("reset")) {
+  if (a.has("reset")) {
     resetSettings();
     msg = "Kembali ke default (flash dikosongkan)";
   }
 
-  server.send(200, "text/plain", msg);
+  return 200;
+}
+
+
+void handleSetParameters() {
+
+  WebArgs a;
+  String msg;
+  int code = processSet(a, msg);
+
+  server.send(code, "text/plain", msg);
 }
 
 
@@ -1342,6 +1391,20 @@ void handleTelemetry() {
 }
 
 
+// Format CSV rekaman jatuh, dipakai /api/fall.csv dan perintah BT "fall"
+const char FALL_CSV_HEADER[] = "t_ms,angle,target,pid,p,i,d,gyro,left,right\n";
+
+void formatFallLine(int k, int len, char* line, size_t size) {
+
+  const LogSample &s = fallBuf[k];
+  int tms = (k - len + 1) * 10;   // 0 = sampel terakhir sebelum jatuh
+
+  snprintf(line, size, "%d,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d\n",
+           tms, s.angle / 100.0f, s.target / 100.0f, s.pid / 10.0f, s.p / 10.0f, s.i / 10.0f,
+           s.d / 10.0f, s.gyro / 100.0f, s.left, s.right);
+}
+
+
 // CSV 3 detik terakhir sebelum jatuh. Dikirim bertahap (chunked).
 void handleFallCSV() {
 
@@ -1354,7 +1417,7 @@ void handleFallCSV() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv", "");
 
-  server.sendContent("t_ms,angle,target,pid,p,i,d,gyro,left,right\n");
+  server.sendContent(FALL_CSV_HEADER);
 
   char line[120];
   String chunk;
@@ -1362,11 +1425,7 @@ void handleFallCSV() {
 
   for (int k = 0; k < fallLen; k++) {
 
-    const LogSample &s = fallBuf[k];
-    int tms = (k - fallLen + 1) * 10;   // 0 = sampel terakhir sebelum jatuh
-
-    snprintf(line, sizeof(line), "%d,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d\n",
-             tms, s.angle, s.target, s.pid, s.p, s.i, s.d, s.gyro, s.left, s.right);
+    formatFallLine(k, fallLen, line, sizeof(line));
 
     chunk += line;
 
@@ -1391,6 +1450,422 @@ void initWebServer() {
   server.begin();
 
   Serial.println("[OK] Web dashboard: http://192.168.4.1");
+}
+
+// =====================================================
+// BLUETOOTH SERIAL (Ambalancing_BT)
+//
+// Semua I/O SerialBT ada di btTask (core 0). loop() (core 1) TIDAK pernah
+// memanggil SerialBT. loop() hanya:
+//  - menyalin snapshot telemetri (publishBtSample), dan
+//  - menjalankan perintah dari antrean (serviceBtCommands), sama seperti
+//    server.handleClient(), supaya semua perubahan parameter tetap di core 1.
+// Stream data dibuang (tidak ditunggu) kalau link BT sedang padat.
+// =====================================================
+
+BluetoothSerial SerialBT;
+
+struct BtSample {
+  uint32_t tMs;
+  float angle, pid, p, i, d;
+  int16_t left, right;
+  bool armed, fallen;
+};
+
+BtSample btSample = {};
+portMUX_TYPE btMux = portMUX_INITIALIZER_UNLOCKED;
+
+const int BT_CMD_LEN = 96;
+const int BT_RESP_LEN = 256;
+
+struct BtCmd  { char text[BT_CMD_LEN]; };
+struct BtResp { char text[BT_RESP_LEN]; };
+
+QueueHandle_t btCmdQ = NULL;    // btTask -> loop()
+QueueHandle_t btRespQ = NULL;   // loop() -> btTask
+
+volatile bool btCongested = false;
+
+// Diagnosa boot SPP (diisi callback, dicetak sekali dari btTask)
+volatile int btSppInitStatus = -1;    // -1 = event belum datang
+volatile int btSppStartStatus = -1;
+volatile int btSppStartScn = -1;
+uint32_t btDropped = 0;   // ditambah dari dua core -> __atomic_fetch_add
+bool btReady = false;
+
+const unsigned long BT_STREAM_MS = 50;   // 20 Hz
+const char BT_STREAM_HEADER[] = "t_ms,angle,pid,p,i,d,left,right,armed,fallen\n";
+
+
+// Dipanggil dari loop() tiap langkah kontrol. Hanya salin ~40 byte.
+void publishBtSample(float correctedAngle) {
+
+  if (!btReady) return;
+
+  BtSample s;
+  s.tMs = millis();
+  s.angle = correctedAngle;
+  s.pid = pidOutput;
+  s.p = pTerm;
+  s.i = iTerm;
+  s.d = dTerm;
+  s.left = (int16_t)debugLeftMotor;
+  s.right = (int16_t)debugRightMotor;
+  s.armed = armed;
+  s.fallen = fallen;
+
+  portENTER_CRITICAL(&btMux);
+  btSample = s;
+  portEXIT_CRITICAL(&btMux);
+}
+
+
+// "set kp=30 ki=0.1" -> pasangan key/value untuk processSet()
+struct LineArgs : ArgSource {
+
+  static const int MAX_ARGS = 8;
+  String keys[MAX_ARGS];
+  String vals[MAX_ARGS];
+  int n = 0;
+
+  bool add(const String &k, const String &v) {
+    if (n >= MAX_ARGS) return false;
+    keys[n] = k;
+    vals[n] = v;
+    n++;
+    return true;
+  }
+
+  bool has(const char* name) const override {
+    for (int k = 0; k < n; k++) if (keys[k] == name) return true;
+    return false;
+  }
+
+  String get(const char* name) const override {
+    for (int k = 0; k < n; k++) if (keys[k] == name) return vals[k];
+    return String();
+  }
+};
+
+// Key /api/set yang boleh lewat BT. arm, motortest, calib, reset sengaja tidak ada.
+const char* const BT_ALLOWED_KEYS[] = {
+  "kp", "ki", "kd", "balance", "offset", "mbias", "minpwm", "minpwmn", "fold", "save"
+};
+
+bool btKeyAllowed(const String &k) {
+  for (const char* a : BT_ALLOWED_KEYS) if (k == a) return true;
+  return false;
+}
+
+
+// Dipanggil dari loop(): taruh balasan di antrean, buang kalau antrean penuh.
+void btReply(const char* fmt, ...) {
+
+  BtResp r;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(r.text, sizeof(r.text) - 1, fmt, ap);
+  va_end(ap);
+  strcat(r.text, "\n");
+
+  if (xQueueSend(btRespQ, &r, 0) != pdTRUE) __atomic_fetch_add(&btDropped, 1, __ATOMIC_RELAXED);
+}
+
+
+// Waktu loop kontrol (maks dalam 1 detik terakhir), mikrodetik
+uint32_t loopMaxPeriodUs = 0;   // jarak antar langkah kontrol (nominal 5000)
+uint32_t loopMaxExecUs = 0;     // lama satu langkah kontrol
+uint32_t curMaxPeriodUs = 0;
+uint32_t curMaxExecUs = 0;
+unsigned long loopStatsStart = 0;
+
+
+// Jalan di loop() (core 1)
+void handleBtCommand(const char* line) {
+
+  if (strcmp(line, "get") == 0) {
+    btReply("#GET kp=%.2f,ki=%.3f,kd=%.3f,minpwm=%d,minpwmn=%d,offset=%.2f,balance=%.2f,mbias=%.1f,"
+            "armed=%d,fallen=%d,dirty=%d,fallid=%lu,loopmax_us=%lu,ctrlmax_us=%lu,bt_drop=%lu",
+            Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
+            armed, fallen, settingsDirty, (unsigned long)fallId,
+            (unsigned long)loopMaxPeriodUs, (unsigned long)loopMaxExecUs, (unsigned long)btDropped);
+    return;
+  }
+
+  LineArgs a;
+
+  if (strcmp(line, "fold") == 0 || strcmp(line, "save") == 0) {
+    a.add(line, "1");
+  }
+  else if (strncmp(line, "set ", 4) == 0) {
+
+    String rest = String(line + 4);
+    int pos = 0;
+
+    while (pos < (int)rest.length()) {
+
+      while (pos < (int)rest.length() && rest[pos] == ' ') pos++;
+      if (pos >= (int)rest.length()) break;
+
+      int end = rest.indexOf(' ', pos);
+      if (end < 0) end = rest.length();
+
+      String tok = rest.substring(pos, end);
+      pos = end;
+
+      int eq = tok.indexOf('=');
+      String k = eq < 0 ? tok : tok.substring(0, eq);
+      String v = eq < 0 ? String("1") : tok.substring(eq + 1);
+
+      if (!btKeyAllowed(k)) {
+        btReply("#ERR '%s' tidak diizinkan lewat BT", k.c_str());
+        return;
+      }
+      if (!a.add(k, v)) {
+        btReply("#ERR terlalu banyak parameter");
+        return;
+      }
+    }
+
+    if (a.n == 0) {
+      btReply("#ERR format: set key=value [key=value ...]");
+      return;
+    }
+  }
+  else {
+    btReply("#ERR perintah tidak dikenal: %s", line);
+    return;
+  }
+
+  if (armed && (a.has("fold") || a.has("save"))) {
+    btReply("#ERR DISARM dulu (fold/save ditolak saat ARMED)");
+    return;
+  }
+
+  String msg;
+  int code = processSet(a, msg);
+
+  btReply("#%s %s", code == 200 ? "OK" : "ERR", msg.c_str());
+}
+
+
+// Dipanggil dari loop(): maksimal satu perintah per putaran
+void serviceBtCommands() {
+
+  if (!btReady) return;
+
+  BtCmd c;
+  if (xQueueReceive(btCmdQ, &c, 0) == pdTRUE) handleBtCommand(c.text);
+}
+
+
+// ---------- Mulai dari sini hanya dijalankan di btTask (core 0) ----------
+
+// Callback stack SPP: lacak status padat (congestion) link
+void btSppCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t* param) {
+
+  switch (event) {
+    case ESP_SPP_INIT_EVT:     btSppInitStatus = param->init.status; break;
+    case ESP_SPP_START_EVT:    btSppStartStatus = param->start.status; btSppStartScn = param->start.scn; break;
+    case ESP_SPP_CONG_EVT:     btCongested = param->cong.cong; break;
+    case ESP_SPP_WRITE_EVT:    if (param->write.cong) btCongested = true; break;
+    case ESP_SPP_SRV_OPEN_EVT: btCongested = false; break;
+    case ESP_SPP_CLOSE_EVT:    btCongested = false; break;
+    default: break;
+  }
+}
+
+
+// mayDrop = true : stream data, langsung dibuang kalau link padat.
+// mayDrop = false: balasan perintah / dump, tunggu sebentar (yang tertahan hanya btTask).
+bool btWrite(const char* s, bool mayDrop) {
+
+  if (!SerialBT.hasClient()) return false;
+
+  if (btCongested) {
+
+    if (mayDrop) {
+      __atomic_fetch_add(&btDropped, 1, __ATOMIC_RELAXED);
+      return false;
+    }
+
+    for (int k = 0; k < 100 && btCongested && SerialBT.hasClient(); k++) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+
+  size_t len = strlen(s);
+  return SerialBT.write((const uint8_t*)s, len) == len;
+}
+
+
+void btDumpFall() {
+
+  if (armed && !fallen) {
+    btWrite("#ERR Robot sedang balancing, coba lagi setelah jatuh atau DISARM\n", false);
+    return;
+  }
+
+  uint32_t id = fallId;
+  int len = fallLen;
+  char line[120];
+
+  snprintf(line, sizeof(line), "#FALL id=%lu n=%d\n", (unsigned long)id, len);
+  btWrite(line, false);
+  btWrite(FALL_CSV_HEADER, false);
+
+  for (int k = 0; k < len; k++) {
+    if (!SerialBT.hasClient()) return;
+    formatFallLine(k, len, line, sizeof(line));
+    btWrite(line, false);
+  }
+
+  // Robot bisa jatuh lagi selama dump (hanya kalau diberdirikan + jatuh lagi)
+  btWrite(fallId == id ? "#END FALL\n" : "#ERR rekaman tertimpa saat dikirim, ulangi 'fall'\n", false);
+}
+
+
+void btHandleLine(char* line) {
+
+  // buang spasi di awal/akhir
+  while (*line == ' ') line++;
+  int n = strlen(line);
+  while (n > 0 && line[n - 1] == ' ') line[--n] = '\0';
+  if (n == 0) return;
+
+  if (strcmp(line, "fall") == 0) {
+    btDumpFall();
+    return;
+  }
+
+  BtCmd c;
+  strncpy(c.text, line, sizeof(c.text) - 1);
+  c.text[sizeof(c.text) - 1] = '\0';
+
+  if (xQueueSend(btCmdQ, &c, 0) != pdTRUE) {
+    btWrite("#ERR antrean perintah penuh\n", false);
+  }
+}
+
+
+void btTask(void*) {
+
+  // Diagnosa sekali saat boot: apakah server SPP benar-benar jalan
+  Serial.printf("[BT] task started on core %d\n", xPortGetCoreID());
+  for (int k = 0; k < 40 && btSppStartStatus < 0; k++) vTaskDelay(pdMS_TO_TICKS(50));
+  Serial.printf("[BT] SPP init_evt status=%d, start_evt status=%d scn=%d (0 = OK, -1 = tidak ada event)\n",
+                btSppInitStatus, btSppStartStatus, btSppStartScn);
+
+  char line[BT_CMD_LEN];
+  int len = 0;
+  bool overflow = false;
+  bool hadClient = false;
+  unsigned long lastStream = millis();
+
+  for (;;) {
+
+    bool client = SerialBT.hasClient();
+
+    if (client && !hadClient) {
+      btWrite("#Ambalancing_BT: get | set key=value | fold | save | fall\n", false);
+      btWrite(BT_STREAM_HEADER, false);
+    }
+    hadClient = client;
+
+    // Terima perintah per baris
+    while (SerialBT.available()) {
+
+      int ch = SerialBT.read();
+      if (ch < 0) break;
+
+      if (ch == '\n' || ch == '\r') {
+        if (overflow) {
+          btWrite("#ERR baris terlalu panjang\n", false);
+        } else if (len > 0) {
+          line[len] = '\0';
+          btHandleLine(line);
+        }
+        len = 0;
+        overflow = false;
+      }
+      else if (len < BT_CMD_LEN - 1) {
+        line[len++] = (char)tolower(ch);
+      }
+      else {
+        overflow = true;
+      }
+    }
+
+    // Balasan dari loop()
+    BtResp r;
+    while (xQueueReceive(btRespQ, &r, 0) == pdTRUE) btWrite(r.text, false);
+
+    // Stream 20 Hz
+    unsigned long now = millis();
+
+    if (now - lastStream >= BT_STREAM_MS) {
+
+      lastStream += BT_STREAM_MS;
+      if (now - lastStream >= BT_STREAM_MS) lastStream = now;   // tertinggal jauh: jangan kejar
+
+      if (client) {
+
+        BtSample s;
+        portENTER_CRITICAL(&btMux);
+        s = btSample;
+        portEXIT_CRITICAL(&btMux);
+
+        char buf[120];
+        snprintf(buf, sizeof(buf), "%lu,%.2f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d\n",
+                 (unsigned long)s.tMs, s.angle, s.pid, s.p, s.i, s.d,
+                 s.left, s.right, s.armed, s.fallen);
+
+        btWrite(buf, true);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+
+void initBluetooth() {
+
+  btCmdQ = xQueueCreate(4, sizeof(BtCmd));
+  btRespQ = xQueueCreate(4, sizeof(BtResp));
+
+  if (!btCmdQ || !btRespQ) {
+    Serial.println("[ERROR] Bluetooth queue");
+    return;
+  }
+
+  SerialBT.register_callback(btSppCallback);
+
+  Serial.printf("[BT] before begin: classicInUse=%d classicMemReleased=%d bleMemReleased=%d ctrl_status=%d heap=%u\n",
+                btClassicInUse(), btMemReleased(BT_MODE_CLASSIC_BT), btMemReleased(BT_MODE_BLE),
+                (int)esp_bt_controller_get_status(), (unsigned)ESP.getFreeHeap());
+
+  bool btOk = SerialBT.begin("Ambalancing_BT", false, true);   // slave, disableBLE = true (Classic saja)
+
+  const uint8_t* mac = esp_bt_dev_get_address();
+  Serial.printf("[BT] SerialBT.begin() = %d, ctrl_status=%d (2=enabled), classicMemReleased=%d, mac=%02X:%02X:%02X:%02X:%02X:%02X, heap=%u\n",
+                btOk, (int)esp_bt_controller_get_status(), btMemReleased(BT_MODE_CLASSIC_BT),
+                mac ? mac[0] : 0, mac ? mac[1] : 0, mac ? mac[2] : 0,
+                mac ? mac[3] : 0, mac ? mac[4] : 0, mac ? mac[5] : 0, (unsigned)ESP.getFreeHeap());
+
+  if (!btOk) {
+    Serial.println("[ERROR] Bluetooth");
+    return;
+  }
+
+  if (xTaskCreatePinnedToCore(btTask, "btTask", 6144, NULL, 1, NULL, 0) != pdPASS) {
+    Serial.println("[ERROR] Bluetooth task");
+    return;
+  }
+
+  btReady = true;
+  Serial.println("[OK] Bluetooth: Ambalancing_BT");
+  printHeap("after BT");
 }
 
 // =====================================================
@@ -1427,6 +1902,8 @@ void setup() {
 
   Serial.println((p1 && p2 && p3 && p4) ? "[OK] Motor PWM" : "[ERROR] Motor PWM");
 
+  printHeap("boot");
+
   // Parameter dari flash
   loadSettings();
   Serial.printf("[OK] Settings: Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f\n",
@@ -1447,6 +1924,10 @@ void setup() {
 
   // Web dashboard
   initWebServer();
+  printHeap("after WiFi");
+
+  // Bluetooth (task sendiri di core 0)
+  initBluetooth();
 
   // I2C + MPU
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -1468,6 +1949,7 @@ void setup() {
   gyroFiltered = 0;
   previousTime = micros();
 
+  printHeap("ready");
   Serial.println("===== READY - ARM motor dari dashboard =====");
 }
 
@@ -1480,6 +1962,8 @@ void loop() {
   unsigned long currentTime = micros();
 
   if (currentTime - previousTime >= LOOP_TIME) {
+
+    uint32_t periodUs = currentTime - previousTime;
 
     float dt = (currentTime - previousTime) / 1000000.0;
     previousTime = currentTime;
@@ -1545,6 +2029,8 @@ void loop() {
     debugPIDOutput = pidOutput;
     debugGyro = gyroRate;
 
+    publishBtSample(correctedAngle);
+
     // Debug serial tiap 50 ms, format Teleplot (>nama:nilai)
     if (millis() - lastDebug >= 50) {
 
@@ -1559,19 +2045,41 @@ void loop() {
 
       Serial.println(buf);
     }
+
+    // Statistik waktu loop (untuk perintah BT "get")
+    uint32_t execUs = micros() - currentTime;
+    if (periodUs > curMaxPeriodUs) curMaxPeriodUs = periodUs;
+    if (execUs > curMaxExecUs) curMaxExecUs = execUs;
+
+    if (millis() - loopStatsStart >= 1000) {
+      loopStatsStart = millis();
+      loopMaxPeriodUs = curMaxPeriodUs;
+      loopMaxExecUs = curMaxExecUs;
+      curMaxPeriodUs = 0;
+      curMaxExecUs = 0;
+    }
   }
 
   // Tugas non-kritis dikerjakan di sela-sela loop kontrol
   checkWiFiCommands();
   server.handleClient();
+  serviceBtCommands();
+
+  // Heap tiap 5 detik selama 20 detik pertama
+  if (millis() <= 21000 && millis() - lastHeapPrint >= 5000) {
+    lastHeapPrint = millis();
+    char tag[16];
+    snprintf(tag, sizeof(tag), "t=%lus", millis() / 1000);
+    printHeap(tag);
+  }
 
   // Status ringkas tiap 2 detik
   if (millis() - lastStatusPrint >= 2000) {
 
     lastStatusPrint = millis();
 
-    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d\n",
+    Serial.printf("# armed=%d fallen=%d Kp=%.2f Ki=%.3f Kd=%.3f minPWM=%d/%d offset=%.2f trim=%.2f mbias=%.1f falls=%d/%d heap=%u min=%u\n",
                   armed, fallen, Kp, Ki, Kd, minPWM, minPWMNeg, uprightOffset, balanceTrim, motorBias,
-                  fallsPos, fallsNeg);
+                  fallsPos, fallsNeg, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
   }
 }
