@@ -93,7 +93,7 @@ const float GYRO_LPF = 0.5;      // 0..1, makin kecil makin halus (dan makin lam
 // PWM CONFIGURATION
 // =====================================================
 
-const int PWM_FREQ = 20000;
+const int PWM_FREQ = 1000;   // eksperimen: L9110S lebih baik di frekuensi rendah (dulu 20000)
 const int PWM_RESOLUTION = 8;
 const int MAX_PWM = 255;
 
