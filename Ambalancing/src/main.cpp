@@ -2213,7 +2213,13 @@ void motorWatchdogTask(void*) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    if (micros() - lastControlUs > WATCHDOG_US) {
+    // Baca lastControlUs DULU, baru micros(). Kalau dibalik, loop() (core 1) bisa
+    // menulis nilai yang lebih baru di antaranya -> selisih negatif -> unsigned
+    // wrap ke ~4e9 -> trip palsu. Perbandingan signed sebagai pengaman tambahan.
+    uint32_t last = lastControlUs;
+    uint32_t now = micros();
+
+    if ((int32_t)(now - last) > (int32_t)WATCHDOG_US) {
       // Paksa semua PWM 0 selama langkah kontrol belum jalan lagi
       ledcWrite(A1A, 0);
       ledcWrite(A1B, 0);
