@@ -1160,9 +1160,32 @@ struct ArgSource {
   virtual String get(const char* name) const = 0;
 };
 
-struct WebArgs : ArgSource {
-  bool has(const char* name) const override { return server.hasArg(name); }
-  String get(const char* name) const override { return server.arg(name); }
+// Pasangan key/value hasil salinan: dari query /api/set atau baris "set kp=30 ki=0.1".
+// Disalin supaya processSet() bisa dijalankan di loop() (core 1), bukan di task web/TCP.
+struct LineArgs : ArgSource {
+
+  static const int MAX_ARGS = 16;
+  String keys[MAX_ARGS];
+  String vals[MAX_ARGS];
+  int n = 0;
+
+  bool add(const String &k, const String &v) {
+    if (n >= MAX_ARGS) return false;
+    keys[n] = k;
+    vals[n] = v;
+    n++;
+    return true;
+  }
+
+  bool has(const char* name) const override {
+    for (int k = 0; k < n; k++) if (keys[k] == name) return true;
+    return false;
+  }
+
+  String get(const char* name) const override {
+    for (int k = 0; k < n; k++) if (keys[k] == name) return vals[k];
+    return String();
+  }
 };
 
 
@@ -1320,13 +1343,64 @@ int processSet(const ArgSource &a, String &msg) {
 }
 
 
+// /api/set dijalankan di loop(): webTask menyalin argumen, menaruh permintaan di
+// antrean, lalu menunggu balasan. Yang menunggu hanya webTask, bukan loop kontrol.
+struct WebSetReq {
+  LineArgs args;
+  String msg;
+  int code;
+};
+
+WebSetReq webSetReq;                    // satu slot: webTask hanya melayani satu request sekaligus
+QueueHandle_t webSetQ = NULL;           // webTask -> loop(), isi: WebSetReq*
+SemaphoreHandle_t webSetDone = NULL;    // loop() -> webTask
+bool webTaskRunning = false;            // false = setup()/haltWithError(): satu thread, langsung jalankan
+
+
 void handleSetParameters() {
 
-  WebArgs a;
-  String msg;
-  int code = processSet(a, msg);
+  webSetReq.args = LineArgs();
+  webSetReq.msg = "";
+  webSetReq.code = 500;
 
-  server.send(code, "text/plain", msg);
+  for (int k = 0; k < server.args(); k++) {
+    if (!webSetReq.args.add(server.argName(k), server.arg(k))) {
+      server.send(400, "text/plain", "Terlalu banyak parameter");
+      return;
+    }
+  }
+
+  if (!webTaskRunning) {
+    webSetReq.code = processSet(webSetReq.args, webSetReq.msg);
+    server.send(webSetReq.code, "text/plain", webSetReq.msg);
+    return;
+  }
+
+  WebSetReq* req = &webSetReq;
+  xSemaphoreTake(webSetDone, 0);   // buang sinyal lama kalau ada
+
+  if (xQueueSend(webSetQ, &req, pdMS_TO_TICKS(100)) != pdTRUE) {
+    server.send(503, "text/plain", "Robot sibuk, coba lagi");
+    return;
+  }
+
+  // loop() melayani tiap putaran (~5 ms). Tunggu sampai selesai supaya slot tidak
+  // dipakai ulang selagi loop() masih membacanya.
+  xSemaphoreTake(webSetDone, portMAX_DELAY);
+
+  server.send(webSetReq.code, "text/plain", webSetReq.msg);
+}
+
+
+// Dipanggil dari loop(): jalankan permintaan /api/set yang menunggu
+void serviceWebSet() {
+
+  WebSetReq* req;
+
+  if (webSetQ && xQueueReceive(webSetQ, &req, 0) == pdTRUE) {
+    req->code = processSet(req->args, req->msg);
+    xSemaphoreGive(webSetDone);
+  }
 }
 
 
@@ -1468,9 +1542,23 @@ void initWebServer() {
   server.on("/api/set", HTTP_GET, handleSetParameters);
   server.on("/api/fall.csv", HTTP_GET, handleFallCSV);
 
+  webSetQ = xQueueCreate(1, sizeof(WebSetReq*));
+  webSetDone = xSemaphoreCreateBinary();
+
   server.begin();
 
   Serial.println("[OK] Web dashboard: http://192.168.4.1");
+}
+
+
+// Web server di task sendiri (core 0) supaya kirim halaman / JSON lewat WiFi
+// tidak pernah menahan loop kontrol. Dimulai di akhir setup().
+void webTask(void*) {
+
+  for (;;) {
+    server.handleClient();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
 }
 
 // =====================================================
@@ -1484,8 +1572,8 @@ void initWebServer() {
 // Semua I/O socket ada di tcpTask (core 0). loop() (core 1) tidak pernah
 // menyentuh socket. loop() hanya:
 //  - menyalin snapshot telemetri (publishStreamSample), dan
-//  - menjalankan perintah dari antrean (serviceTextCommands), seperti
-//    server.handleClient(), supaya semua perubahan parameter tetap di core 1.
+//  - menjalankan perintah dari antrean (serviceTextCommands), sama seperti
+//    /api/set (serviceWebSet), supaya semua perubahan parameter tetap di core 1.
 // Baris stream dibuang (tidak ditunggu) kalau buffer kirim TCP penuh.
 // Satu klien sekaligus; klien baru menggantikan klien lama.
 // =====================================================
@@ -1540,33 +1628,6 @@ void publishStreamSample(float correctedAngle) {
   portEXIT_CRITICAL(&streamMux);
 }
 
-
-// "set kp=30 ki=0.1" -> pasangan key/value untuk processSet()
-struct LineArgs : ArgSource {
-
-  static const int MAX_ARGS = 8;
-  String keys[MAX_ARGS];
-  String vals[MAX_ARGS];
-  int n = 0;
-
-  bool add(const String &k, const String &v) {
-    if (n >= MAX_ARGS) return false;
-    keys[n] = k;
-    vals[n] = v;
-    n++;
-    return true;
-  }
-
-  bool has(const char* name) const override {
-    for (int k = 0; k < n; k++) if (keys[k] == name) return true;
-    return false;
-  }
-
-  String get(const char* name) const override {
-    for (int k = 0; k < n; k++) if (keys[k] == name) return vals[k];
-    return String();
-  }
-};
 
 // Key /api/set yang boleh lewat perintah teks. arm, motortest, calib, reset sengaja tidak ada.
 const char* const CMD_ALLOWED_KEYS[] = {
@@ -2017,6 +2078,15 @@ void setup() {
   }
   Serial.println("[OK] Motor watchdog 50 ms");
 
+  // Web server pindah ke task sendiri (sebelumnya di loop(), bisa menahan loop > 300 ms)
+  webTaskRunning = true;   // sebelum task dibuat: sejak ini /api/set lewat antrean ke loop()
+  if (!webSetQ || !webSetDone ||
+      xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, NULL, 0) != pdPASS) {
+    webTaskRunning = false;
+    haltWithError("[ERROR] Web task");
+  }
+  Serial.println("[OK] Web server task (core 0)");
+
   printHeap("ready");
   Serial.println("===== READY - ARM motor dari dashboard =====");
 }
@@ -2169,7 +2239,7 @@ void loop() {
 
   // Tugas non-kritis dikerjakan di sela-sela loop kontrol
   checkWiFiCommands();
-  server.handleClient();
+  serviceWebSet();
   serviceTextCommands();
 
   // Heap tiap 5 detik selama 20 detik pertama
