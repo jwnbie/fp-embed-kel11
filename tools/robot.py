@@ -1,17 +1,18 @@
-"""Alat Bluetooth untuk robot Ambalancing (RFCOMM langsung, tanpa COM port / pyserial).
+"""Alat perintah teks untuk robot Ambalancing lewat WiFi (TCP).
+
+Laptop harus tersambung ke WiFi robot "Ambalancing_mk2".
 
 Pemakaian (dari folder mana saja):
-  python tools/bt.py get
-  python tools/bt.py set kp=42 [kd=0.2 ...]
-  python tools/bt.py stream 5          -> logs/bt_<timestamp>.csv + ringkasan
-  python tools/bt.py fall              -> logs/fall_<timestamp>.csv
-Opsi: --addr 20:50:0D:D0:E4:52  --ch 1  --timeout 10
+  python tools/robot.py get
+  python tools/robot.py set kp=42 [kd=0.2 ...]
+  python tools/robot.py stream 5          -> logs/tcp_<timestamp>.csv + ringkasan
+  python tools/robot.py fall              -> logs/fall_<timestamp>.csv
+Opsi: --host 192.168.4.1  --port 3333  --timeout 5
 
 Firmware: baris yang diawali '#' adalah balasan (#OK, #ERR, #GET, #FALL, #END FALL),
 baris lain adalah stream CSV 20 Hz: t_ms,angle,pid,p,i,d,left,right,armed,fallen.
 arm, motortest, calib, reset ditolak firmware dan juga ditolak di sini.
-Semua operasi punya batas waktu; socket selalu ditutup supaya robot bisa
-menerima koneksi berikutnya.
+Semua operasi punya batas waktu; socket selalu ditutup.
 """
 import argparse
 import math
@@ -20,8 +21,8 @@ import socket
 import sys
 import time
 
-DEFAULT_ADDR = "20:50:0D:D0:E4:52"
-DEFAULT_CH = 1                      # scn=1 dari log boot
+DEFAULT_HOST = "192.168.4.1"
+DEFAULT_PORT = 3333
 # CSV ditulis ke <repo>/logs/ (folder ini ada di .git/info/exclude, tidak ikut commit)
 LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
 STREAM_HEADER = "t_ms,angle,pid,p,i,d,left,right,armed,fallen"
@@ -29,11 +30,20 @@ FORBIDDEN = {"arm", "motortest", "calib", "reset"}
 PID_SAT = 254.5                     # |pid| >= ini dihitung saturasi (MAX_PWM 255)
 
 
-class BtLink:
-    def __init__(self, addr, ch, timeout):
-        self.sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-        self.sock.settimeout(timeout)
-        self.sock.connect((addr, ch))
+class RobotLink:
+    def __init__(self, host, port, timeout, retries=1):
+        last = None
+        for attempt in range(retries + 1):
+            try:
+                self.sock = socket.create_connection((host, port), timeout=timeout)
+                break
+            except (socket.timeout, TimeoutError, ConnectionRefusedError, OSError) as e:
+                last = e
+                if attempt < retries:
+                    print(f"connect gagal ({type(e).__name__}: {e}), ulangi...", file=sys.stderr)
+                    time.sleep(1)
+        else:
+            raise last
         self.sock.settimeout(0.2)   # recv pendek, batas total diatur pemanggil
         self.buf = b""
 
@@ -62,7 +72,7 @@ class BtLink:
                 if text:
                     yield text
             try:
-                chunk = self.sock.recv(1024)
+                chunk = self.sock.recv(4096)
             except socket.timeout:
                 continue
             if not chunk:
@@ -94,47 +104,29 @@ def cmd_get(link, args):
 
 
 def cmd_set(link, args):
-    pairs = args.pairs
-    for p in pairs:
-        if "=" not in p:
-            print(f"format salah: {p} (harus KEY=VAL)")
-            return 2
-        if p.split("=", 1)[0].lower() in FORBIDDEN:
-            print(f"ditolak: {p.split('=', 1)[0]} tidak boleh dikirim lewat BT")
-            return 2
-    text = link.command("set " + " ".join(pairs), ("#OK", "#ERR"))
+    text = link.command("set " + " ".join(args.pairs), ("#OK", "#ERR"))
     print(text)
     return 0 if text.startswith("#OK") else 1
 
 
-def cmd_stream(link, args):
-    before = parse_get(link.command("get", ("#GET",)))
-    rows = []
-    t0 = time.monotonic()
-    for text in link.lines(t0 + args.seconds):
-        if text.startswith("#") or text.startswith("t_ms"):
-            continue
-        parts = text.split(",")
-        if len(parts) != 10:
-            continue
-        try:
-            rows.append([int(parts[0])] + [float(x) for x in parts[1:6]] + [int(x) for x in parts[6:]])
-        except ValueError:
-            continue
-    after = parse_get(link.command("get", ("#GET",)))
+def check_pairs(pairs):
+    for p in pairs:
+        if "=" not in p:
+            return f"format salah: {p} (harus KEY=VAL)"
+        if p.split("=", 1)[0].lower() in FORBIDDEN:
+            return f"ditolak: {p.split('=', 1)[0]} tidak boleh dikirim lewat perintah teks"
+    return None
 
-    path = os.path.join(LOG_DIR, f"bt_{stamp()}.csv")
-    with open(path, "w", newline="") as f:
-        f.write(STREAM_HEADER + "\n")
-        for r in rows:
-            f.write(",".join(str(x) for x in r) + "\n")
 
+def summarize(rows, seconds, path, before, after, error):
     n = len(rows)
     bal = [r for r in rows if r[8] == 1 and r[9] == 0]
     basis = bal if bal else rows
     label = "balancing" if bal else "SEMUA sampel (tidak ada yang balancing)"
     print(f"file: {path}")
-    print(f"sampel: {n} dalam {args.seconds:.0f} s ({n / args.seconds:.1f} Hz, target 20)")
+    if error:
+        print(f"PERINGATAN: stream terputus ({error}); data di atas hanya sampai titik itu")
+    print(f"sampel: {n} dalam {seconds:.1f} s ({n / seconds:.1f} Hz, target 20)" if seconds > 0 else f"sampel: {n}")
     print(f"balancing samples: {len(bal)}")
     if basis:
         ang = [r[1] for r in basis]
@@ -145,10 +137,51 @@ def cmd_stream(link, args):
         print(f"avg PID: {sum(pid) / len(pid):.2f}")
         print(f"avg angle: {mean_a:.3f} deg, std angle: {std_a:.3f} deg")
         print(f"PID saturasi (|pid| >= {PID_SAT}): {sum(1 for p in pid if abs(p) >= PID_SAT)}")
-    print(f"bt_drop: {after.get('bt_drop')} (awal {before.get('bt_drop')}, "
-          f"selama stream +{int(after.get('bt_drop', 0)) - int(before.get('bt_drop', 0))})")
-    print(f"loopmax_us: {after.get('loopmax_us')}, ctrlmax_us: {after.get('ctrlmax_us')}")
-    return 0
+    if before and after:
+        print(f"drop: {after.get('drop')} (awal {before.get('drop')}, "
+              f"selama stream +{int(after.get('drop', 0)) - int(before.get('drop', 0))})")
+        print(f"loopmax_us: {after.get('loopmax_us')}, ctrlmax_us: {after.get('ctrlmax_us')}, "
+              f"heap: {after.get('heap')}, minheap: {after.get('minheap')}, "
+              f"mpufail: {after.get('mpufail')}, wdtrip: {after.get('wdtrip')}")
+    else:
+        print("get penutup tidak didapat (koneksi putus)")
+
+
+def cmd_stream(link, args):
+    before = parse_get(link.command("get", ("#GET",)))
+    rows = []
+    error = None
+    t0 = time.monotonic()
+    try:
+        for text in link.lines(t0 + args.seconds):
+            if text.startswith("#") or text.startswith("t_ms"):
+                continue
+            parts = text.split(",")
+            if len(parts) != 10:
+                continue
+            try:
+                rows.append([int(parts[0])] + [float(x) for x in parts[1:6]] + [int(x) for x in parts[6:]])
+            except ValueError:
+                continue
+    except (OSError, ConnectionError) as e:
+        error = f"{type(e).__name__}: {e}"
+    elapsed = time.monotonic() - t0
+
+    after = None
+    if error is None:
+        try:
+            after = parse_get(link.command("get", ("#GET",)))
+        except (OSError, TimeoutError, ConnectionError) as e:
+            error = f"get penutup: {type(e).__name__}: {e}"
+
+    path = os.path.join(LOG_DIR, f"tcp_{stamp()}.csv")
+    with open(path, "w", newline="") as f:
+        f.write(STREAM_HEADER + "\n")
+        for r in rows:
+            f.write(",".join(str(x) for x in r) + "\n")
+
+    summarize(rows, elapsed, path, before, after, error)
+    return 0 if error is None else 1
 
 
 def cmd_fall(link, args):
@@ -185,12 +218,10 @@ def cmd_fall(link, args):
 
 
 def main():
-    os.makedirs(LOG_DIR, exist_ok=True)
-
-    ap = argparse.ArgumentParser(description="Ambalancing Bluetooth tool (RFCOMM)")
-    ap.add_argument("--addr", default=DEFAULT_ADDR)
-    ap.add_argument("--ch", type=int, default=DEFAULT_CH)
-    ap.add_argument("--timeout", type=float, default=10.0, help="batas waktu connect (s)")
+    ap = argparse.ArgumentParser(description="Ambalancing perintah teks lewat WiFi (TCP)")
+    ap.add_argument("--host", default=DEFAULT_HOST)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--timeout", type=float, default=5.0, help="batas waktu connect (s)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("get")
     sp = sub.add_parser("set")
@@ -200,9 +231,16 @@ def main():
     sub.add_parser("fall")
     args = ap.parse_args()
 
+    if args.cmd == "set":
+        problem = check_pairs(args.pairs)
+        if problem:
+            print(problem)
+            return 2
+
+    os.makedirs(LOG_DIR, exist_ok=True)
     handlers = {"get": cmd_get, "set": cmd_set, "stream": cmd_stream, "fall": cmd_fall}
     try:
-        with BtLink(args.addr, args.ch, args.timeout) as link:
+        with RobotLink(args.host, args.port, args.timeout) as link:
             return handlers[args.cmd](link, args)
     except (OSError, TimeoutError, ConnectionError) as e:
         print(f"ERROR {type(e).__name__}: {e}")
